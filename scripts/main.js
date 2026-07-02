@@ -326,6 +326,15 @@ function firstFiniteNumber(values, fallback = null) {
   return fallback;
 }
 
+function firstElevationBound(values, fallback) {
+  for (const value of values) {
+    if (value === null || value === undefined || value === "") continue;
+    const number = Number(value);
+    if (!Number.isNaN(number)) return number;
+  }
+  return fallback;
+}
+
 function wallElevationRange(document) {
   const flags = document?.flags ?? {};
   const helperRange = (() => {
@@ -337,7 +346,6 @@ function wallElevationRange(document) {
   })();
 
   const bottomCandidates = [
-    helperRange?.rangeBottom,
     flags?.["wall-height"]?.bottom,
     flags?.levels?.rangeBottom,
     flags?.wallHeight?.wallHeightBottom,
@@ -351,7 +359,6 @@ function wallElevationRange(document) {
   ];
 
   const topCandidates = [
-    helperRange?.rangeTop,
     flags?.["wall-height"]?.top,
     flags?.levels?.rangeTop,
     flags?.wallHeight?.wallHeightTop,
@@ -361,13 +368,17 @@ function wallElevationRange(document) {
     flags?.levels?.wallHeightTop
   ];
 
-  const bottom = firstFiniteNumber(bottomCandidates, null);
-  const top = firstFiniteNumber(topCandidates, null);
+  const explicitBottom = firstElevationBound(bottomCandidates, null);
+  const explicitTop = firstElevationBound(topCandidates, null);
+  const bottom = explicitBottom ?? firstElevationBound([helperRange?.rangeBottom], -Infinity);
+  const top = explicitTop ?? firstElevationBound([helperRange?.rangeTop], Infinity);
+  const hasExplicitBound = explicitBottom !== null || explicitTop !== null;
+  const hasPositiveSpan = !(Number.isFinite(bottom) && Number.isFinite(top) && top <= bottom);
 
   return {
-    bottom: bottom ?? 0,
-    top: top ?? bottom ?? Infinity,
-    hasRange: bottom !== null || top !== null
+    bottom,
+    top,
+    hasRange: hasExplicitBound && hasPositiveSpan
   };
 }
 
@@ -376,8 +387,10 @@ function wallElevationValue(document) {
 }
 
 function doorRenderElevationValue(document) {
-  const elevation = wallElevationValue(document);
-  return (Number.isFinite(elevation) ? elevation : 0) + DOOR_ELEVATION_OFFSET;
+  const range = wallElevationRange(document);
+  const backgroundElevation = finiteNumber(canvas?.primary?.background?.elevation) ?? 0;
+  if (!range.hasRange || !Number.isFinite(range.bottom)) return backgroundElevation;
+  return range.bottom + DOOR_ELEVATION_OFFSET;
 }
 
 function wallGeometryKey(document) {
@@ -390,7 +403,7 @@ function doorSortIndex(document) {
 }
 
 function activeLevelsElevation() {
-  if (!game?.modules?.get?.("levels")?.active && !CONFIG?.Levels) return null;
+  if (!game?.modules?.get?.("levels")?.active) return null;
 
   if (game?.user?.isGM && CONFIG?.Levels?.UI?.rangeEnabled) {
     const range = CONFIG.Levels.UI.currentRange ?? CONFIG.Levels.UI.getRange?.();
@@ -482,6 +495,8 @@ function copyFiniteProps(source, keys) {
 }
 
 function wallHeightFlagsForTemporaryWall(document) {
+  if (!wallElevationRange(document).hasRange) return {};
+
   const flags = document?.flags ?? {};
   const copied = {};
 

@@ -15,6 +15,19 @@ light-blocking walls with the door animation.
 Existing door flags from `v11-animated-doors` are still read, so configured
 doors keep their textures and animation settings after the package rename.
 
+## 0.6.19
+
+- Temporary light-refraction walls no longer inherit Wall Height's degenerate
+  `0-0` bounds from ordinary doors. Their shadows now block light at every
+  viewing height, while real Levels ranges continue to be copied unchanged.
+
+## 0.6.18
+
+- Doors on ordinary scenes remain visible to players and token vision when
+  Levels is disabled or the wall only has Wall Height's degenerate `0-0`
+  bounds. Real Levels ranges such as `0-10` and `10-20` keep their existing
+  floor visibility and render elevation behavior.
+
 ## 0.6.17
 
 - Mirrored swing-door textures now keep a matching hinge side. When `Flip`
