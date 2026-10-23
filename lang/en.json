@@ -7,5 +7,13 @@
   "UAD.DoorSound.HeavyStoneSliding": "Heavy stone sliding door",
   "UAD.DoorSound.HeavyMetalSliding": "Heavy metal sliding door",
   "UAD.DoorSound.HeavyPrisonCell": "Heavy prison cell door",
-  "UAD.DoorSound.HugeCityMetalGate": "Huge city metal gate"
+  "UAD.DoorSound.HugeCityMetalGate": "Huge city metal gate",
+  "UAD.Window": "Window",
+  "UAD.WindowSound.Creaky": "Window: Creaky wooden",
+  "UAD.WindowSound.Wood": "Window: Ordinary wooden",
+  "UAD.WindowSound.Heavy": "Window: Heavy wooden",
+  "UAD.WindowSound.Metal": "Window: Metal",
+  "UAD.WindowSound.Contemporary": "Window: Ordinary modern",
+  "UAD.SceneDoorLight": "Toggle light for all scene doors and windows",
+  "UAD.SceneLightError": "Could not change scene door lighting."
 }

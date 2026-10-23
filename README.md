@@ -15,6 +15,82 @@ light-blocking walls with the door animation.
 Existing door flags from `v11-animated-doors` are still read, so configured
 doors keep their textures and animation settings after the package rename.
 
+## 0.7.5
+
+- Replaced ordinary wood, heavy wood, metal and modern window opening/closing
+  with new source recordings. Ordinary wood preserves a longer movement; heavy
+  wood uses wooden shutter movement instead of squeaky hinges. Metal uses an
+  actual aluminum window instead of a prison-door impact. Modern uses a different
+  window recording instead of the previous isolated handle snippets.
+- Eight cues retain consecutive recorded actions, with short edge fades and
+  peak normalization. No added impacts, reversed actions or pitch shifting.
+- Creaky wood, the five preset IDs/names, locking and all animation code are
+  unchanged. New audio filenames bypass cached 0.7.4 sounds.
+
+## 0.7.4
+
+- Replaced the window sound menu with five distinct sets: creaky wooden,
+  ordinary wooden, heavy wooden, metal, and ordinary modern. Each has separate
+  opening/closing cues (0.82-1.10 seconds), plus lock, unlock and locked-test sounds.
+- The existing three saved IDs continue to resolve: wood becomes ordinary wood,
+  shutters becomes creaky wood, and the legacy modern ID remains heavy wood as
+  in 0.7.2-0.7.3. Metal and ordinary modern are new choices. No scene data migration
+  or manual reselection is required for existing windows.
+- Opening and closing use different gestures, with material-specific filtering,
+  layering and timing. Ordinary wood has no added hinge creak, heavy wood uses
+  low wooden impacts, metal has a resonant latch/slide, and modern uses handle clicks.
+
+## 0.7.3
+
+- Redesigned all six window opening/closing sounds as short layered game cues
+  (0.45-0.62 seconds): latch and movement for opening, movement and a firm impact
+  for closing. Shutters have staggered wooden impacts; heavy casements have a
+  lower hinge/body sound. Removed long creaks and field-recording pauses.
+- Added short fades, gentle compression and matched peak levels. Existing preset
+  IDs, names and lock/unlock/test behavior remain unchanged. New audio filenames
+  ensure browsers load the redesigned cues.
+
+## 0.7.2
+
+- Replaced all three window presets with distinct medieval-style wooden
+  casement, oak shutter and heavy forged-hinge sounds. Each preset uses separate
+  opening and closing audio, with trimmed pauses and matched peak levels.
+- Preserved preset IDs, including the former modern-window ID, so existing
+  windows automatically use the new recordings. New asset paths avoid old cached
+  audio. Original audio files remain available for direct-path compatibility.
+- All three presets retain wooden lock, unlock and locked-test sounds.
+
+## 0.7.1
+
+- Fixed `door: 3 is not a valid choice` when saving windows or changing sounds.
+  The WallConfig patch now resolves v11's global lexical class and normalizes
+  the UI-only Window value in both form serialization and submission.
+- Windows now support the native Locked state and GM right-click locking.
+  GMs see a locked-window icon; players see a closed window and cannot open it.
+- Window presets include native Foundry lock/unlock/test sounds: wooden latches
+  for wood and shutters, metal hardware for modern windows.
+
+## 0.7.0
+
+- Added Window to Door Configuration, with distinct open/closed control icons
+  and two states. Uses a regular v11 door plus the `isWindow` module flag;
+  native wall restrictions, permissions and animation settings still apply.
+- The Window wall tool now creates an interactive window automatically, keeping
+  Foundry's default window sight/light thresholds. Existing walls are unchanged.
+- Added wooden window, creaky wooden shutter and modern window sound presets,
+  with separate opening and closing clips. Credits are in `sounds/LICENSES.md`.
+- Added a GM-only lightbulb toggle in the Walls toolbar. It changes the animation
+  Light checkbox (`refractLight`) on all doors, secret doors and windows in the
+  viewed scene in one batch. It does not change wall sight/light restrictions.
+  When settings are mixed the button is inactive; clicking enables all.
+- Restored Foundry's native resize handle in Wall Configuration.
+
+## 0.6.20
+
+- Swapped the opening-direction behavior behind `Обычное` and `Обратное`
+  without renaming the options. `Обычное` now uses the previous reverse-side
+  opening direction.
+
 ## 0.6.19
 
 - Temporary light-refraction walls no longer inherit Wall Height's degenerate

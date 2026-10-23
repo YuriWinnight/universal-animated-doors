@@ -4,6 +4,9 @@ const PACKAGE_IDS = Object.freeze([MODULE_ID, ...LEGACY_MODULE_IDS]);
 const CLOSING_LIGHT_RESTORE_FLAG = "closingLightRestore";
 const DOOR_PRIMARY_SORT = -1;
 const DOOR_ELEVATION_OFFSET = 0.01;
+// UI-only value: v11 stores windows as regular doors with a module flag.
+const WINDOW_FORM_VALUE = 3;
+const WINDOW_SOUND = "uadWindowWood";
 
 const DEFAULTS = Object.freeze({
   enabled: true,
@@ -95,6 +98,37 @@ const MODULE_DOOR_SOUNDS = Object.freeze({
   uadHugeCityMetalGate: {
     label: "UAD.DoorSound.HugeCityMetalGate",
     file: "huge-city-metal-gate.m4a"
+  },
+  uadWindowShutters: {
+    label: "UAD.WindowSound.Creaky",
+    open: "window-v4-creaky-open.ogg",
+    close: "window-v4-creaky-close.ogg",
+    lockSound: "woodBasic"
+  },
+  uadWindowWood: {
+    label: "UAD.WindowSound.Wood",
+    open: "window-v5-wood-open.ogg",
+    close: "window-v5-wood-close.ogg",
+    lockSound: "woodBasic"
+  },
+  uadWindowModern: {
+    // This legacy ID has represented the heavy casement since 0.7.2.
+    label: "UAD.WindowSound.Heavy",
+    open: "window-v5-heavy-open.ogg",
+    close: "window-v5-heavy-close.ogg",
+    lockSound: "woodBasic"
+  },
+  uadWindowMetal: {
+    label: "UAD.WindowSound.Metal",
+    open: "window-v5-metal-open.ogg",
+    close: "window-v5-metal-close.ogg",
+    lockSound: "metal"
+  },
+  uadWindowContemporary: {
+    label: "UAD.WindowSound.Contemporary",
+    open: "window-v5-modern-open.ogg",
+    close: "window-v5-modern-close.ogg",
+    lockSound: "metal"
   }
 });
 
@@ -214,7 +248,90 @@ function isSecretDoorDocument(document) {
 
 function isDoorFormValue(value) {
   const doorType = Number(value ?? doorNone());
-  return doorType === doorDoor() || doorType === doorSecret();
+  return doorType === doorDoor() || doorType === doorSecret() || doorType === WINDOW_FORM_VALUE;
+}
+
+function isWindowDocument(document) {
+  return Number(document?.door) === doorDoor() && document?.flags?.[MODULE_ID]?.isWindow === true;
+}
+
+function patchWindowControls() {
+  CONFIG.controlIcons.uadWindowClosed = `modules/${MODULE_ID}/icons/window-closed.svg`;
+  CONFIG.controlIcons.uadWindowOpen = `modules/${MODULE_ID}/icons/window-open.svg`;
+  CONFIG.controlIcons.uadWindowLocked = `modules/${MODULE_ID}/icons/window-locked.svg`;
+  const controls = DoorControl.prototype;
+  if (!controls._uadWindowsPatched) {
+    const getIcon = controls._getTexture;
+    controls._getTexture = function (...args) {
+      if (!isWindowDocument(this.wall.document)) return getIcon.apply(this, args);
+      if (game.user.isGM && Number(this.wall.document.ds) === CONST.WALL_DOOR_STATES.LOCKED) {
+        return getTexture(CONFIG.controlIcons.uadWindowLocked);
+      }
+      return getTexture(isOpenDocument(this.wall.document)
+        ? CONFIG.controlIcons.uadWindowOpen : CONFIG.controlIcons.uadWindowClosed);
+    };
+    controls._uadWindowsPatched = true;
+  }
+
+  const walls = WallsLayer.prototype;
+  if (!walls._uadWindowsPatched) {
+    const wallData = walls._getWallDataFromActiveTool;
+    walls._getWallDataFromActiveTool = function (tool, ...args) {
+      const data = wallData.call(this, tool, ...args);
+      if (tool === "window") {
+        data.door = doorDoor();
+        data.ds = CONST.WALL_DOOR_STATES.CLOSED;
+        data.doorSound = WINDOW_SOUND;
+        data.flags ??= {};
+        data.flags[MODULE_ID] = { ...data.flags[MODULE_ID], isWindow: true };
+      }
+      return data;
+    };
+    walls._uadWindowsPatched = true;
+  }
+}
+
+function normalizeWindowUpdate(document, changes) {
+  const windowType = Number(changes.door ?? document.door) === doorDoor();
+  if (changes.door !== undefined && !windowType) changes[`flags.${MODULE_ID}.isWindow`] = false;
+}
+
+function sceneDoors(scene = canvas?.scene) {
+  return Array.from(scene?.walls ?? []).filter(wall => isDoorDocument(wall) && !isTemporaryLightWall(wall));
+}
+
+let sceneLightUpdatePending = false;
+async function toggleSceneDoorLight(enabled) {
+  if (!game.user.isGM || !canvas?.scene || sceneLightUpdatePending) return;
+  const scene = canvas.scene;
+  const updates = sceneDoors(scene)
+    .filter(wall => readDoorConfig(wall).refractLight !== enabled)
+    .map(wall => {
+      const update = { _id: wall.id };
+      // Preserve settings on doors still using the legacy module's flag namespace.
+      writeV11ADFormData(update, { ...readDoorConfig(wall), refractLight: enabled });
+      return update;
+    });
+  sceneLightUpdatePending = true;
+  try {
+    if (updates.length) await scene.updateEmbeddedDocuments("Wall", updates, { sound: false });
+  } catch (error) {
+    console.error(`${MODULE_ID} | Could not update scene door lighting`, error);
+    ui.notifications.error(game.i18n.localize("UAD.SceneLightError"));
+  } finally {
+    sceneLightUpdatePending = false;
+    refreshSceneDoorLightTool();
+  }
+}
+
+function refreshSceneDoorLightTool() {
+  if (sceneLightUpdatePending) return;
+  const tool = ui.controls?.controls?.find(control => control.name === "walls")?.tools
+    ?.find(tool => tool.name === "uad-door-light");
+  if (!tool) return;
+  const doors = sceneDoors();
+  tool.active = doors.length > 0 && doors.every(wall => readDoorConfig(wall).refractLight);
+  ui.controls.render();
 }
 
 function isOpenDocument(document) {
@@ -268,9 +385,14 @@ function registerCoreDoorSounds() {
 
   try {
     for (const [key, preset] of Object.entries(MODULE_DOOR_SOUNDS)) {
-      const src = `modules/${MODULE_ID}/sounds/${preset.file}`;
       const entry = { label: preset.label };
-      for (const interaction of DOOR_SOUND_INTERACTIONS) entry[interaction] = src;
+      for (const interaction of DOOR_SOUND_INTERACTIONS) {
+        const file = preset[interaction] ?? preset.file;
+        if (file) entry[interaction] = `modules/${MODULE_ID}/sounds/${file}`;
+        else if (preset.lockSound && ["lock", "unlock", "test"].includes(interaction)) {
+          entry[interaction] = doorSounds[preset.lockSound]?.[interaction];
+        }
+      }
       doorSounds[key] = entry;
     }
   } catch (error) {
@@ -737,7 +859,7 @@ class AnimatedDoorOverlay {
   }
 
   getTargets(open) {
-    const sign = this.cfg.direction === "reverse" ? -1 : 1;
+    const sign = this.cfg.direction === "reverse" ? 1 : -1;
     const strength = Math.max(0.05, this.cfg.strength);
     const targets = [];
 
@@ -1652,6 +1774,16 @@ function isSubmittingAsDoor(form, formData, document) {
   return isDoorFormValue(getFormDoorValue(form, formData, document));
 }
 
+function writeWindowFormData(formData, form, document) {
+  const value = getFormDoorValue(form, formData, document);
+  const windowSelected = Number(value) === WINDOW_FORM_VALUE;
+  formData[`flags.${MODULE_ID}.isWindow`] = windowSelected;
+  if (windowSelected) {
+    formData.door = doorDoor();
+    if ("data.door" in formData) formData["data.door"] = doorDoor();
+  }
+}
+
 async function saveDoorConfigToDocument(document, cfg) {
   if (!document?.update) return;
   const updateData = {};
@@ -1666,7 +1798,7 @@ function getLatestWallDocument(document, id) {
 }
 
 function patchWallConfig() {
-  const WallConfigClass = globalThis.WallConfig;
+  const WallConfigClass = typeof WallConfig !== "undefined" ? WallConfig : globalThis.WallConfig;
   if (!WallConfigClass?.prototype || WallConfigClass.prototype._v11adPatched) return;
 
   const defaultOptions = foundry?.utils?.deepClone
@@ -1689,6 +1821,14 @@ function patchWallConfig() {
     debug("Could not patch WallConfig defaultOptions", error);
   }
 
+  // Normalize before any consumer can pass form data to v11's Wall schema.
+  const originalGetSubmitData = WallConfigClass.prototype._getSubmitData;
+  WallConfigClass.prototype._getSubmitData = function (...args) {
+    const formData = originalGetSubmitData.apply(this, args);
+    writeWindowFormData(formData, this.form, getWallDocument(this.object));
+    return formData;
+  };
+
   const originalUpdateObject = WallConfigClass.prototype._updateObject;
   WallConfigClass.prototype._updateObject = async function patchedAnimatedDoorUpdateObject(event, formData) {
     const document = getWallDocument(this.object);
@@ -1700,6 +1840,7 @@ function patchWallConfig() {
       : { ...readDoorConfig(document), enabled: false };
 
     writeV11ADFormData(formData, cfg);
+    writeWindowFormData(formData, form, document);
 
     const result = await originalUpdateObject.call(this, event, formData);
 
@@ -1732,47 +1873,7 @@ function ensureResizableWallConfig(app, $html) {
   const headerHeight = $window.find(".window-header").outerHeight() || 30;
   $window.find(".window-content").css({ height: `${height - headerHeight}px`, overflow: "auto" });
 
-  $window.find(".v11ad-resize-handle").remove();
-
-  const handle = $('<div class="window-resizable-handle v11ad-resize-handle" title="Растянуть"><i class="fas fa-expand-alt"></i></div>');
-  $window.append(handle);
-
-  const win = $window[0];
-  const ownerDocument = win?.ownerDocument || globalThis.document;
-
-  handle.on("mousedown", (event) => {
-    event.preventDefault();
-    event.stopPropagation();
-
-    const startX = event.clientX;
-    const startY = event.clientY;
-    const rect = win.getBoundingClientRect();
-    const startWidth = rect.width;
-    const startHeight = rect.height;
-
-    const applySize = (nextWidth, nextHeight) => {
-      const safeWidth = Math.max(460, nextWidth);
-      const safeHeight = Math.max(420, nextHeight);
-      app.setPosition({ width: safeWidth, height: safeHeight });
-      $window.css({ width: `${safeWidth}px`, height: `${safeHeight}px` });
-      const header = $window.find(".window-header").outerHeight() || 30;
-      $window.find(".window-content").css({ height: `${safeHeight - header}px`, overflow: "auto" });
-    };
-
-    const onMove = (moveEvent) => {
-      applySize(startWidth + (moveEvent.clientX - startX), startHeight + (moveEvent.clientY - startY));
-    };
-
-    const onUp = () => {
-      ownerDocument.removeEventListener("mousemove", onMove);
-      ownerDocument.removeEventListener("mouseup", onUp);
-      ownerDocument.body?.classList?.remove("v11ad-resizing");
-    };
-
-    ownerDocument.body?.classList?.add("v11ad-resizing");
-    ownerDocument.addEventListener("mousemove", onMove);
-    ownerDocument.addEventListener("mouseup", onUp);
-  });
+  // Foundry's Draggable owns the native resize handle and its pointer listeners.
 }
 
 function selected(value, expected) {
@@ -1908,6 +2009,12 @@ function renderWallConfig(app, html) {
   });
 
   const doorFields = findDoorFields($html);
+  doorFields.each((_, element) => {
+    if (!element.querySelector(`option[value="${WINDOW_FORM_VALUE}"]`)) {
+      element.add(new Option(game.i18n.localize("UAD.Window"), WINDOW_FORM_VALUE));
+    }
+    if (isWindowDocument(document)) element.value = String(WINDOW_FORM_VALUE);
+  });
   const doorGroup = doorFields.first().closest(".form-group");
   if (doorGroup.length) doorGroup.after(block);
   else {
@@ -1923,11 +2030,17 @@ function renderWallConfig(app, html) {
   };
 
   doorFields.on(`change.${MODULE_ID} input.${MODULE_ID}`, updateDoorVisibility);
+  doorFields.on(`change.${MODULE_ID}`, () => {
+    if (Number(doorFields.first().val()) !== WINDOW_FORM_VALUE) return;
+    const sound = $html.find('[name="doorSound"]');
+    if (!sound.val()) sound.val(WINDOW_SOUND);
+  });
   updateDoorVisibility();
 }
 
 Hooks.once("init", () => {
   registerCoreDoorSounds();
+  patchWindowControls();
 
   game.settings.register(MODULE_ID, "defaultTexture", {
     name: "Текстура двери по умолчанию",
@@ -1965,10 +2078,26 @@ Hooks.once("ready", () => {
 
 Hooks.on("renderWallConfig", renderWallConfig);
 
+Hooks.on("getSceneControlButtons", (controls) => {
+  if (!game.user.isGM) return;
+  const walls = controls.find(control => control.name === "walls");
+  if (!walls) return;
+  const doors = sceneDoors();
+  walls.tools.push({
+    name: "uad-door-light",
+    title: "UAD.SceneDoorLight",
+    icon: "fas fa-lightbulb",
+    toggle: true,
+    active: doors.length > 0 && doors.every(wall => readDoorConfig(wall).refractLight),
+    onClick: toggleSceneDoorLight
+  });
+});
+
 Hooks.on("canvasReady", () => {
   lightBender.cleanupScene();
   manager.rebuild();
   manager.refreshLevelVisibility();
+  refreshSceneDoorLightTool();
 });
 Hooks.on("canvasTearDown", () => manager.clear());
 
@@ -1976,8 +2105,10 @@ Hooks.on("createWall", (document) => {
   if (!isCurrentCanvasSceneDocument(document)) return;
   if (isTemporaryLightWall(document)) return;
   manager.refreshWall(document, { animate: false });
+  refreshSceneDoorLightTool();
 });
 Hooks.on("preUpdateWall", (document, changes) => {
+  normalizeWindowUpdate(document, changes);
   if (!isCurrentCanvasSceneDocument(document)) return;
   if (isTemporaryLightWall(document)) return;
   lightBender.prepareClosing(document, changes);
@@ -1988,11 +2119,19 @@ Hooks.on("updateWall", (document, changes) => {
   if (lightBender.shouldIgnoreSourceWallUpdate(document, changes)) return;
   const animate = Object.prototype.hasOwnProperty.call(changes, "ds");
   manager.refreshWall(document, { animate });
+  const moduleChanges = changes.flags?.[MODULE_ID];
+  if (moduleChanges?.isWindow !== undefined || changes[`flags.${MODULE_ID}.isWindow`] !== undefined) {
+    const control = document.object?.doorControl;
+    if (control?.icon) control.icon.texture = control._getTexture();
+  }
+  if (changes.door !== undefined || moduleChanges?.refractLight !== undefined
+    || changes[`flags.${MODULE_ID}.refractLight`] !== undefined) refreshSceneDoorLightTool();
 });
 Hooks.on("deleteWall", (document) => {
   if (!isCurrentCanvasSceneDocument(document)) return;
   if (isTemporaryLightWall(document)) return;
   manager.removeWall(document.id);
+  refreshSceneDoorLightTool();
 });
 
 Hooks.on("levelsUiChangeLevel", () => manager.refreshLevelVisibility());

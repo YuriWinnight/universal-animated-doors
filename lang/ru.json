@@ -7,5 +7,13 @@
   "UAD.DoorSound.HeavyStoneSliding": "Тяжёлая каменная раздвижная дверь",
   "UAD.DoorSound.HeavyMetalSliding": "Тяжёлая металлическая раздвижная дверь",
   "UAD.DoorSound.HeavyPrisonCell": "Тяжёлая дверь клетки камеры тюрьмы",
-  "UAD.DoorSound.HugeCityMetalGate": "Огромные металлические ворота города"
+  "UAD.DoorSound.HugeCityMetalGate": "Огромные металлические ворота города",
+  "UAD.Window": "Окно",
+  "UAD.WindowSound.Creaky": "Окно: Скрипящее деревянное",
+  "UAD.WindowSound.Wood": "Окно: Обычное деревянное",
+  "UAD.WindowSound.Heavy": "Окно: Тяжёлое деревянное",
+  "UAD.WindowSound.Metal": "Окно: Металлическое",
+  "UAD.WindowSound.Contemporary": "Окно: Современное обычное",
+  "UAD.SceneDoorLight": "Свет всех дверей и окон сцены: вкл./выкл.",
+  "UAD.SceneLightError": "Не удалось изменить свет дверей сцены."
 }
