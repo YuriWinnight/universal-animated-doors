@@ -5,15 +5,45 @@ light-blocking walls with the door animation.
 
 ## Install
 
+In Foundry VTT 11, use Add-on Modules > Install Module with this manifest URL:
+
+https://github.com/YuriWinnight/universal-animated-doors/releases/latest/download/module.json
+
+Existing installations using this URL can use Check for Update.
+For a manual installation or migration from the old module:
+
 1. Disable the old `v11-animated-doors` module in every world where it is active.
 2. Remove the old `Data/modules/v11-animated-doors` folder.
-3. Extract `universal-animated-doors` into `Data/modules/`.
+3. Extract the release ZIP into `Data/modules/universal-animated-doors/` so that `module.json` is directly inside that folder.
 4. Restart Foundry VTT.
 5. Enable `Universal Animated Doors` in the world.
 6. Hard-refresh the browser page with Ctrl+F5.
 
 Existing door flags from `v11-animated-doors` are still read, so configured
 doors keep their textures and animation settings after the package rename.
+
+## 0.8.2
+
+- Swing doors default to 1.2 strength (108 degrees). Existing overrides are preserved.
+- Keep Tagger with the scrolling controls, leaving just the submit button in the footer.
+- Limit resizing at the screen edge without moving the window origin.
+
+## 0.8.1
+
+- Open swing, swivel and sliding doors keep sight and light restrictions along
+  their final position without adding persistent scene walls.
+- Wall settings scroll independently from the footer with Lock & Key and
+  Monk's Active Tile Triggers. The resize handle has its own space.
+- Neutral collection button, wood-tone filtering and one/two-cell widths.
+
+## 0.8.0
+
+- 419 grid-aligned door textures from Forgotten Adventures (FA).
+  The included artwork is not licensed for standalone redistribution by this release.
+- Filter by material, type and cell width. Hover or focus to inspect the artwork.
+- Preview scale, offsets and animation on the canvas without modifying the wall.
+- Separate door and window sound groups, resizable wall sheet and library.
+- Frame-paced, batched updates for temporary light walls.
 
 ## 0.7.5
 

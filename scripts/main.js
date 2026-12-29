@@ -1,3 +1,5 @@
+import { DoorCollection, textureBase, groupSounds, boundResize } from "./collection.js";
+
 const MODULE_ID = "universal-animated-doors";
 const LEGACY_MODULE_IDS = Object.freeze(["v11-animated-doors"]);
 const PACKAGE_IDS = Object.freeze([MODULE_ID, ...LEGACY_MODULE_IDS]);
@@ -16,20 +18,22 @@ const DEFAULTS = Object.freeze({
   double: false,
   flip: false,
   duration: 500,
-  strength: 1,
+  strength: 1.2,
   refractLight: true,
   offsetX: 0,
-  offsetY: 0
+  offsetY: 0,
+  scaleX: 100,
+  scaleY: 100
 });
 
 const DOOR_ANIMATIONS = ["none", "ascend", "descend", "slide", "swing", "swivel"];
 const DIRECTIONS = ["default", "reverse"];
-const CONFIG_FLAG_KEYS = ["enabled", "texture", "animation", "direction", "double", "flip", "duration", "strength", "refractLight", "offsetX", "offsetY"];
+const CONFIG_FLAG_KEYS = ["enabled", "texture", "animation", "direction", "double", "flip", "duration", "strength", "refractLight", "offsetX", "offsetY", "scaleX", "scaleY"];
 const LIGHT_UPDATE_TARGETS = Object.freeze({
-  minMs: 28,
+  minMs: 16,
   maxMs: 88,
-  samples: 16,
-  minLeadMs: 10,
+  samples: 32,
+  minLeadMs: 4,
   maxLeadMs: 58,
   latencyBudgetMs: 38,
   criticalLatencyMs: 84,
@@ -59,6 +63,8 @@ const RU = Object.freeze({
   refractLight: "Свет",
   offsetX: "Сдвиг текстуры X",
   offsetY: "Сдвиг текстуры Y",
+  scaleX: "Ширина",
+  scaleY: "Высота",
   sound: "Звук двери",
   choose: "Выбрать",
   none: "Нет",
@@ -407,6 +413,10 @@ function escapeHTML(value) {
   return text.replace(/[&<>"']/g, (char) => entities[char]);
 }
 
+function defaultStrength(animation = DEFAULTS.animation) {
+  return animation === "swing" ? DEFAULTS.strength : 1;
+}
+
 function readDoorConfig(document) {
   const flags = getPackageFlags(document);
   const defaultTexture = setting("defaultTexture") || "";
@@ -419,10 +429,12 @@ function readDoorConfig(document) {
     double: asBoolean(flags.double ?? DEFAULTS.double),
     flip: asBoolean(flags.flip ?? DEFAULTS.flip),
     duration: clampNumber(flags.duration, 0, 10000, DEFAULTS.duration),
-    strength: clampNumber(flags.strength, 0, 3, DEFAULTS.strength),
+    strength: clampNumber(flags.strength, 0, 3, defaultStrength(flags.animation)),
     refractLight: asBoolean(flags.refractLight ?? DEFAULTS.refractLight),
     offsetX: clampNumber(flags.offsetX, -10000, 10000, DEFAULTS.offsetX),
-    offsetY: clampNumber(flags.offsetY, -10000, 10000, DEFAULTS.offsetY)
+    offsetY: clampNumber(flags.offsetY, -10000, 10000, DEFAULTS.offsetY),
+    scaleX: clampNumber(flags.scaleX, 10, 300, 100),
+    scaleY: clampNumber(flags.scaleY, 10, 300, 100)
   };
 
   if (!DOOR_ANIMATIONS.includes(cfg.animation)) cfg.animation = DEFAULTS.animation;
@@ -432,7 +444,7 @@ function readDoorConfig(document) {
 }
 
 function cfgKey(cfg) {
-  return [cfg.texture, cfg.animation, cfg.direction, cfg.double, cfg.flip, cfg.refractLight, cfg.offsetX, cfg.offsetY].join("|");
+  return [cfg.texture, cfg.animation, cfg.direction, cfg.double, cfg.flip, cfg.refractLight, cfg.offsetX, cfg.offsetY, cfg.scaleX, cfg.scaleY].join("|");
 }
 
 function finiteNumber(value) {
@@ -688,7 +700,9 @@ function textureSlice(texture, part) {
 }
 
 class AnimatedDoorOverlay {
-  constructor(document, cfg, texture, { initialOpen = isOpenDocument(document) } = {}) {
+  constructor(document, cfg, texture, { initialOpen = isOpenDocument(document), preview = false } = {}) {
+    this.preview = preview;
+    this.restingWalls = [];
     this.document = document;
     this.cfg = cfg;
     this.texture = texture;
@@ -711,7 +725,8 @@ class AnimatedDoorOverlay {
   }
 
   destroy() {
-    lightBender?.stop?.(this.document?.id);
+    if (!this.preview) lightBender?.stop?.(this.document?.id);
+    this.clearOpenShadow();
     this._destroyed = true;
     if (this._raf) cancelAnimationFrame(this._raf);
     this._raf = null;
@@ -839,15 +854,16 @@ class AnimatedDoorOverlay {
     const scaleX = width / Math.max(1, size.width);
     const maxNaturalHeight = gridSize > 0 ? Math.min(size.height, gridSize) : size.height;
     const scaleY = Math.min(1, maxNaturalHeight / Math.max(1, size.height));
-    sprite.scale.x = mirrorX ? -scaleX : scaleX;
-    sprite.scale.y = scaleY;
+    const naturalX = mirrorX ? -scaleX : scaleX;
+    const naturalY = this.cfg.texture.startsWith(textureBase) ? scaleX : scaleY;
+    sprite.scale.set(naturalX * this.cfg.scaleX / 100, naturalY * this.cfg.scaleY / 100);
 
     container.addChild(sprite);
     this.root.addChild(container);
 
     this.panels.push({
       container,
-      sprite,
+      sprite, naturalX, naturalY,
       baseX: x,
       baseY: y,
       baseAngle: angle,
@@ -919,7 +935,52 @@ class AnimatedDoorOverlay {
     return targets;
   }
 
+  // The moving walls are removed by the GM. Keep the final hinge geometry in
+  // each client's v11 wall index, never in the scene's embedded documents.
+  holdOpenShadow(open, targets) {
+    if (!open || this.preview || !isOpenDocument(this.document) || !this.cfg.refractLight) return;
+    if (!["swing", "swivel", "slide"].includes(this.cfg.animation)) return;
+    if (!canvas?.ready || !isCurrentCanvasSceneDocument(this.document)) return;
+    const tree = canvas.walls?.quadtree;
+    const light = lightBender.getSourceLightData(this.document);
+    if (!tree || !lightBender.hasBlockingLight(light)) return;
+    try {
+      const cls = getDocumentClass("Wall");
+      for (const segment of this.getFrameSegments(targets)) {
+        const data = lightBender.wallDataForSegment(this.document, segment, light);
+        data._id = foundry.utils.randomID();
+        if (this.document.threshold) data.threshold = foundry.utils.deepClone(this.document.threshold);
+        const wall = new Wall(new cls(data, {parent: canvas.scene}));
+        this.restingWalls.push({tree, wall});
+        tree.insert({r: wall.bounds, t: wall});
+        wall.updateIntersections();
+      }
+      if (this.restingWalls.length) this.refreshShadow();
+    } catch (error) {
+      this.clearOpenShadow();
+      debug("Could not place open-door shadow", error);
+    }
+  }
+
+  clearOpenShadow() {
+    if (!this.restingWalls.length) return;
+    for (const {tree, wall} of this.restingWalls.splice(0)) {
+      tree.remove(wall);
+      for (const other of wall.intersectsWith.keys()) other.intersectsWith.delete(wall);
+      wall.intersectsWith.clear();
+      wall.destroy();
+    }
+    this.refreshShadow();
+  }
+
+  refreshShadow() {
+    if (canvas?.ready && isCurrentCanvasSceneDocument(this.document)) {
+      canvas.perception?.update({ initializeLighting: true, initializeVision: true });
+    }
+  }
+
   applyState(open, animate = true) {
+    this.clearOpenShadow();
     if (this._destroyed) return;
     if (this._raf) cancelAnimationFrame(this._raf);
     this._raf = null;
@@ -928,13 +989,14 @@ class AnimatedDoorOverlay {
     const duration = animate ? Math.max(0, this.cfg.duration) : 0;
 
     if (!duration) {
-      lightBender?.stop?.(this.document?.id);
+      if (!this.preview) lightBender?.stop?.(this.document?.id);
       for (const target of targets) {
         target.panel.container.position.set(target.x, target.y);
         target.panel.container.rotation = target.rotation;
         target.panel.container.alpha = target.alpha;
         target.panel.container.scale.set(target.scale, target.scale);
       }
+      this.holdOpenShadow(open, targets);
       return;
     }
 
@@ -948,16 +1010,20 @@ class AnimatedDoorOverlay {
     }));
 
     const start = performance.now();
+    let last = start, progress = 0;
 
-    if (this.cfg.refractLight) {
+    if (!this.preview && this.cfg.refractLight) {
       lightBender?.start?.(this.document, this, { duration, closing: !open, starts, targets, startedAt: start });
-    } else {
+    } else if (!this.preview) {
       lightBender?.stop?.(this.document?.id);
     }
 
     const step = (now) => {
       if (this._destroyed) return;
-      const rawT = Math.min(1, (now - start) / duration);
+      // In preview the duration can change during playback without rewinding.
+      progress += Math.max(0, now - last) / Math.max(1, this.preview ? this.cfg.duration : duration);
+      last = Math.max(last, now);
+      const rawT = Math.min(1, progress);
       const t = easeOutCubic(rawT);
 
       for (let i = 0; i < targets.length; i += 1) {
@@ -972,7 +1038,10 @@ class AnimatedDoorOverlay {
       }
 
       if (rawT < 1) this._raf = requestAnimationFrame(step);
-      else this._raf = null;
+      else {
+        this._raf = null;
+        this.holdOpenShadow(open, targets);
+      }
     };
 
     this._raf = requestAnimationFrame(step);
@@ -982,16 +1051,16 @@ class AnimatedDoorOverlay {
     if (!panel || !frame) return null;
 
     const scale = Math.abs(frame.scale || 1);
-    const width = panel.width * scale;
+    const width = panel.width * scale * this.cfg.scaleX / 100;
     const left = -panel.anchorX * width;
     const right = (1 - panel.anchorX) * width;
     const cos = Math.cos(frame.rotation);
     const sin = Math.sin(frame.rotation);
 
-    const x0 = frame.x + (cos * left);
-    const y0 = frame.y + (sin * left);
-    const x1 = frame.x + (cos * right);
-    const y1 = frame.y + (sin * right);
+    const x0 = frame.x + this.cfg.offsetX + (cos * left);
+    const y0 = frame.y + this.cfg.offsetY + (sin * left);
+    const x1 = frame.x + this.cfg.offsetX + (cos * right);
+    const y1 = frame.y + this.cfg.offsetY + (sin * right);
 
     if ([x0, y0, x1, y1].every(Number.isFinite) && Math.hypot(x1 - x0, y1 - y0) > 1) {
       return [x0, y0, x1, y1];
@@ -1135,35 +1204,64 @@ class AnimatedDoorLightBender {
     const latency = Number.isFinite(state?.updateLatencyMs) ? state.updateLatencyMs : interval;
     return Math.min(
       LIGHT_UPDATE_TARGETS.maxLeadMs,
-      Math.max(LIGHT_UPDATE_TARGETS.minLeadMs, Math.round((interval * 0.35) + (latency * 0.25)))
+      Math.max(LIGHT_UPDATE_TARGETS.minLeadMs, Math.round((interval * 0.25) + (latency * 0.7)))
     );
   }
 
-  startFrameMonitor(sourceId, token) {
-    if (typeof requestAnimationFrame !== "function") return;
+  // One clock and one outstanding request for all moving doors in this scene.
+  requestFrame() {
+    if (this.frame || !this.active.size) return;
+    this.frame = requestAnimationFrame(now => {
+      this.frame = null;
+      this.sampleFrame(now);
+      this.requestFrame();
+    });
+  }
 
-    const state = this.active.get(sourceId);
-    if (!state || state.token !== token || state.frameRaf) return;
-
-    const sample = (now) => {
-      const current = this.active.get(sourceId);
-      if (!current || current.token !== token || current.cleaning) return;
-
-      if (Number.isFinite(current.lastFrameAt)) {
-        const gap = now - current.lastFrameAt;
-        if (Number.isFinite(gap) && gap > 0) {
-          current.frameGapMs = Number.isFinite(current.frameGapMs)
-            ? lerp(current.frameGapMs, gap, 0.35)
-            : gap;
-          this.adaptIntervalForLoad(current, { frameGap: current.frameGapMs });
-        }
+  sampleFrame(now) {
+    const scene = canvas?.scene;
+    const batch = [], sampled = [];
+    for (const [sourceId, state] of this.active) {
+      if (state.scene !== scene || !canvas?.ready || now >= state.end) {
+        this.stop(sourceId);
+        continue;
       }
-
-      current.lastFrameAt = now;
-      current.frameRaf = requestAnimationFrame(sample);
-    };
-
-    state.frameRaf = requestAnimationFrame(sample);
+      if (!state.ids.length) continue;
+      if (state.lastFrameAt !== null) {
+        const gap = now - state.lastFrameAt;
+        state.frameGapMs = state.frameGapMs ? lerp(state.frameGapMs, gap, 0.35) : gap;
+        this.adaptIntervalForLoad(state, { frameGap: state.frameGapMs });
+      }
+      state.lastFrameAt = now;
+      if (this.inFlight || now + 1 < state.nextUpdateAt) continue;
+      const at = Math.min(state.end, now + this.updateLeadForState(state));
+      const segments = this.getOverlaySegments(state.overlay, state.timeline, state.duration, at);
+      const updates = this.collectWallUpdates(state, segments);
+      if (!updates.length) continue;
+      state.lastUpdateSentAt = now;
+      state.nextUpdateAt = now + state.intervalMs;
+      sampled.push(state);
+      batch.push(...updates);
+    }
+    if (!batch.length) return;
+    const sentAt = performance.now();
+    const request = Promise.resolve().then(() =>
+      scene.updateEmbeddedDocuments("Wall", batch, { render: false, diff: false })
+    ).catch(error => {
+      debug("Could not update temporary walls", error);
+      for (const state of sampled) state.lastCoords = [];
+    }).finally(() => {
+      const elapsed = performance.now() - sentAt;
+      if (this.inFlight === request) this.inFlight = null;
+      for (const state of sampled) {
+        state.request = null;
+        if (state.cleaning) continue;
+        state.updateLatencyMs = lerp(state.updateLatencyMs, elapsed, 0.35);
+        this.adaptIntervalForLoad(state, { latency: elapsed });
+      }
+    });
+    this.inFlight = request;
+    for (const state of sampled) state.request = request;
   }
 
   getOverlaySegments(overlay, timeline, duration, sampleAt) {
@@ -1190,83 +1288,6 @@ class AnimatedDoorLightBender {
     }
 
     return updates;
-  }
-
-  storePendingUpdates(state, updates) {
-    if (!state.pendingUpdates) state.pendingUpdates = new Map();
-    for (const update of updates) state.pendingUpdates.set(update._id, update);
-  }
-
-  schedulePendingUpdates(scene, sourceId, token) {
-    const state = this.active.get(sourceId);
-    if (!scene || !state || state.token !== token || state.cleaning || !state.pendingUpdates?.size) return;
-    if (state.updateInFlight || state.drainTimer) return;
-
-    const waitMs = Math.max(1, (Number(state.nextUpdateAt) || 0) - performance.now());
-    state.drainTimer = setTimeout(() => {
-      const current = this.active.get(sourceId);
-      if (!current || current.token !== token || current.cleaning) return;
-
-      current.drainTimer = null;
-      if (current.updateInFlight || !current.pendingUpdates?.size) return;
-
-      const pending = current.pendingUpdates;
-      current.pendingUpdates = null;
-      this.queueWallUpdates(scene, sourceId, token, Array.from(pending.values()));
-    }, waitMs);
-  }
-
-  queueWallUpdates(scene, sourceId, token, updates) {
-    const state = this.active.get(sourceId);
-    if (!scene || !state || state.token !== token || state.cleaning || !updates.length) return;
-
-    if (state.updateInFlight) {
-      this.storePendingUpdates(state, updates);
-      return;
-    }
-
-    const now = performance.now();
-    if ((Number(state.nextUpdateAt) || 0) > now) {
-      this.storePendingUpdates(state, updates);
-      this.schedulePendingUpdates(scene, sourceId, token);
-      return;
-    }
-
-    if (state.drainTimer) {
-      clearTimeout(state.drainTimer);
-      state.drainTimer = null;
-    }
-
-    state.updateInFlight = true;
-    const sentAt = performance.now();
-    state.lastUpdateSentAt = sentAt;
-    state.nextUpdateAt = sentAt + (Number(state.intervalMs) || LIGHT_UPDATE_TARGETS.minMs);
-
-    scene.updateEmbeddedDocuments("Wall", updates, { render: false, diff: false })
-      .catch((error) => {
-        debug("Could not update temporary light walls", error);
-      })
-      .finally(() => {
-        const current = this.active.get(sourceId);
-        if (!current || current.token !== token) return;
-
-        const elapsed = performance.now() - sentAt;
-        if (Number.isFinite(elapsed)) {
-          current.updateLatencyMs = Number.isFinite(current.updateLatencyMs)
-            ? lerp(current.updateLatencyMs, elapsed, 0.25)
-            : elapsed;
-          this.adaptIntervalForLoad(current, { latency: elapsed });
-        }
-
-        current.nextUpdateAt = Math.max(
-          Number(current.nextUpdateAt) || 0,
-          sentAt + (Number(current.intervalMs) || LIGHT_UPDATE_TARGETS.minMs)
-        );
-        current.updateInFlight = false;
-        if (current.cleaning) return;
-
-        this.schedulePendingUpdates(scene, sourceId, token);
-      });
   }
 
   shouldRun(document, overlay, lightData = null) {
@@ -1369,9 +1390,9 @@ class AnimatedDoorLightBender {
       token,
       ids: [],
       timer: null,
-      drainTimer: null,
-      updateInFlight: false,
-      pendingUpdates: null,
+      timeline, overlay, duration: durationMs,
+      end: animationStartedAt + durationMs,
+      nextUpdateAt: 0,
       updateLatencyMs: intervalMs,
       baseIntervalMs: intervalMs,
       intervalMs,
@@ -1380,7 +1401,7 @@ class AnimatedDoorLightBender {
       lastLoadAt: 0,
       lastRecoverAt: 0,
       lastUpdateSentAt: 0,
-      frameRaf: null,
+      request: null,
       lastFrameAt: null,
       frameGapMs: null,
       cleaning: false,
@@ -1405,33 +1426,14 @@ class AnimatedDoorLightBender {
       }
 
       state.ids = created.map((wall) => wall.id).filter(Boolean);
-      this.startFrameMonitor(sourceId, token);
-
-      const tick = () => {
-        const current = this.active.get(sourceId);
-        if (!current || current.token !== token || current.cleaning) return;
-
-        const now = performance.now();
-        const elapsed = now - animationStartedAt;
-        const leadMs = this.updateLeadForState(current);
-        const sampleAt = Math.min(animationStartedAt + durationMs, now + leadMs);
-        const segments = this.getOverlaySegments(overlay, timeline, durationMs, sampleAt);
-        const updates = this.collectWallUpdates(current, segments);
-        if (updates.length) this.queueWallUpdates(scene, sourceId, token, updates);
-
-        if (elapsed >= durationMs) {
-          this.stop(sourceId);
-          return;
-        }
-
-        const remaining = Math.max(1, durationMs - (performance.now() - animationStartedAt));
-        current.timer = setTimeout(tick, Math.min(current.intervalMs, remaining));
-      };
-
-      state.timer = setTimeout(tick, 0);
+      // Safety timeout also cleans up when a background tab suspends rAF.
+      state.timer = setTimeout(() => {
+        if (this.active.get(sourceId) === state) this.stop(sourceId);
+      }, Math.max(0, state.end - performance.now()));
+      this.requestFrame();
     } catch (error) {
       debug("Could not start light refraction", error);
-      this.stop(sourceId);
+      if (this.active.get(sourceId) === state) this.stop(sourceId);
     }
   }
 
@@ -1442,14 +1444,16 @@ class AnimatedDoorLightBender {
     this.active.delete(sourceId);
     state.cleaning = true;
     if (state.timer) clearTimeout(state.timer);
-    if (state.drainTimer) clearTimeout(state.drainTimer);
-    if (state.frameRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(state.frameRaf);
-
+    if (!this.active.size && this.frame) {
+      cancelAnimationFrame(this.frame);
+      this.frame = null;
+    }
     this.finishState(sourceId, state);
   }
 
   async finishState(sourceId, state) {
     try {
+      if (state.request) await state.request;
       const scene = state.scene ?? canvas?.scene;
       if (state.ids?.length && scene) {
         await scene.deleteEmbeddedDocuments("Wall", state.ids, { render: false });
@@ -1661,8 +1665,7 @@ class AnimatedDoorManager {
     const container = this.ensureContainer();
     if (!container) return;
 
-    const nextKey = cfgKey(cfg);
-    const needsTexture = !existing || existing.key !== nextKey;
+    const needsTexture = !existing || existing.cfg.texture !== cfg.texture;
 
     if (!needsTexture) {
       existing.updateDocument(document, cfg);
@@ -1691,7 +1694,7 @@ class AnimatedDoorManager {
     container.addChild(overlay.root);
     if (container === canvas?.primary) refreshPrimarySort();
     this.doors.set(document.id, overlay);
-    overlay.applyState(targetOpen, animate);
+    if (animate) overlay.applyState(targetOpen, true);
     this.scheduleSecretHide(document, cfg, animate);
     this.scheduleLayerOrderCheck();
   }
@@ -1741,10 +1744,12 @@ function getV11ADFormData(form, document = null) {
     double: readCheckboxField(form, "double", current.double),
     flip: readCheckboxField(form, "flip", current.flip),
     duration: clampNumber(readTextField(form, "duration", current.duration), 0, 10000, DEFAULTS.duration),
-    strength: clampNumber(readTextField(form, "strength", current.strength), 0, 3, DEFAULTS.strength),
+    strength: clampNumber(readTextField(form, "strength", current.strength), 0, 3, current.strength),
     refractLight: readCheckboxField(form, "refractLight", current.refractLight),
     offsetX: clampNumber(readTextField(form, "offsetX", current.offsetX), -10000, 10000, DEFAULTS.offsetX),
-    offsetY: clampNumber(readTextField(form, "offsetY", current.offsetY), -10000, 10000, DEFAULTS.offsetY)
+    offsetY: clampNumber(readTextField(form, "offsetY", current.offsetY), -10000, 10000, DEFAULTS.offsetY),
+    scaleX: clampNumber(readTextField(form, "scaleX", current.scaleX), 10, 300, 100),
+    scaleY: clampNumber(readTextField(form, "scaleY", current.scaleY), 10, 300, 100)
   };
 
   if (!DOOR_ANIMATIONS.includes(cfg.animation)) cfg.animation = DEFAULTS.animation;
@@ -1863,17 +1868,29 @@ function ensureResizableWallConfig(app, $html) {
   const $window = app?.element?.length ? app.element : $html.closest(".app.window-app");
   if (!$window?.length) return;
 
-  $window.addClass("v11ad-resizable-window");
+  $window.addClass("v11ad-resizable-window uad-window");
   app.options.resizable = true;
-
-  const width = Math.max(Number($window.outerWidth()) || Number(app.position?.width) || 0, 660);
-  const height = Math.max(Number($window.outerHeight()) || Number(app.position?.height) || 0, 680);
-  app.setPosition({ width, height });
-  $window.css({ width: `${width}px`, height: `${height}px` });
-  const headerHeight = $window.find(".window-header").outerHeight() || 30;
-  $window.find(".window-content").css({ height: `${height - headerHeight}px`, overflow: "auto" });
-
-  // Foundry's Draggable owns the native resize handle and its pointer listeners.
+  // Reassert numeric dimensions even if an asynchronous sheet extension sets
+  // options.height to "auto" before calling setPosition() with no arguments.
+  if (!app._uadSized) {
+    app._uadSized = true;
+    const position = app.setPosition.bind(app);
+    let height = Math.min(680, Math.floor(innerHeight * 0.84));
+    app.setPosition = (options = {}) => {
+      const next = boundResize(app, options);
+      if (Number.isFinite(next.height)) {
+        height = Math.clamped(next.height, Math.min(410, innerHeight - 24), innerHeight - 24);
+        next.height = height;
+        app.element[0].style.setProperty("--uad-sheet-height", height + "px");
+      } else {
+        // Moving and adding tags must not trigger Foundry's auto-height pass.
+        delete next.height;
+      }
+      app.options.height = height;
+      return position(next);
+    };
+    app.setPosition({ width: Math.min(660, innerWidth), height });
+  }
 }
 
 function selected(value, expected) {
@@ -1886,7 +1903,7 @@ function checked(value) {
 
 function dtypeForKey(key) {
   if (["enabled", "double", "flip", "refractLight"].includes(key)) return "Boolean";
-  if (["duration", "strength", "offsetX", "offsetY"].includes(key)) return "Number";
+  if (["duration", "strength", "offsetX", "offsetY", "scaleX", "scaleY"].includes(key)) return "Number";
   return "String";
 }
 
@@ -1918,7 +1935,162 @@ function getCurrentDoorFieldValue($fields, document) {
   return document?.door;
 }
 
+const editors = new Map();
+
+function attachEditor(app, wall, block, doors, html) {
+  const input = block.find('[data-v11ad-key="texture"]');
+  const play = block.find(".uad-play");
+  let picker, overlay, hidden, frame, timeout, pending, disposed = false;
+  let open = Number(html.find('[name="ds"]').val() ?? wall.ds) === stateOpen();
+  let restart = false;
+
+  function reset() {
+    clearTimeout(timeout);
+    cancelAnimationFrame(frame);
+    frame = pending = null;
+    if (hidden && !hidden.destroyed) hidden.renderable = true;
+    hidden = null;
+    overlay?.destroy();
+    overlay = null;
+  }
+
+  function draw(cfg, texture) {
+    if (!overlay || overlay.cfg.texture !== cfg.texture) {
+      const parent = manager.ensureContainer();
+      if (!parent) return;
+      overlay?.destroy();
+      overlay = new AnimatedDoorOverlay(wall, cfg, texture, { initialOpen: open, preview: true });
+      parent.addChild(overlay.root);
+      if (parent === canvas.primary) refreshPrimarySort();
+      const original = manager.doors.get(wall.id)?.root;
+      if (original?.renderable) {
+        hidden = original;
+        hidden.renderable = false;
+      }
+    } else {
+      const previous = overlay.cfg;
+      overlay.cfg = cfg;
+      overlay.updateTextureOffset();
+      if (previous.double !== cfg.double || previous.flip !== cfg.flip || previous.animation !== cfg.animation) {
+        overlay.rebuildPanels();
+        overlay.applyState(open, false);
+      } else {
+        for (const { sprite, naturalX, naturalY } of overlay.panels) {
+          sprite.scale.set(naturalX * cfg.scaleX / 100, naturalY * cfg.scaleY / 100);
+        }
+        if (previous.direction !== cfg.direction || previous.strength !== cfg.strength)
+          overlay.applyState(open, false);
+      }
+    }
+    if (restart) {
+      restart = false;
+      open = !open;
+      overlay.applyState(open, true);
+    }
+    play.attr("title", open ? "Показать закрытие" : "Показать открытие");
+  }
+
+  async function render() {
+    frame = null;
+    if (disposed || !block[0].isConnected || !canvas?.ready || !isCurrentCanvasSceneDocument(wall)) return reset();
+    let cfg = getV11ADFormData(block[0], wall);
+    if (!cfg.enabled || !cfg.texture || !isDoorFormValue(doors.val())) return reset();
+    if (pending?.path === cfg.texture) return;
+    pending = null;
+    let texture = overlay?.cfg.texture === cfg.texture ? overlay.texture : null;
+    if (!texture) {
+      const request = pending = {path: cfg.texture};
+      texture = await loadDoorTexture(cfg.texture);
+      if (request !== pending || disposed) return;
+      pending = null;
+      cfg = getV11ADFormData(block[0], wall);
+      if (!texture || !canvas?.ready || !isCurrentCanvasSceneDocument(wall) ||
+          !block[0].isConnected || !cfg.enabled || !isDoorFormValue(doors.val()) ||
+          cfg.texture !== request.path) return reset();
+    }
+    draw(cfg, texture);
+  }
+
+  function schedule() {
+    if (disposed || frame) return;
+    frame = requestAnimationFrame(() => render().catch(error => {
+      reset();
+      debug("Preview unavailable", error);
+    }));
+  }
+
+  let customStrength = getPackageFlags(wall).strength != null;
+  block.on("input change", "[data-range], [data-v11ad-key]", event => {
+    const field = event.currentTarget;
+    const key = field.dataset.range || field.dataset.v11adKey;
+    if (key === "strength") customStrength = true;
+    if (key === "animation" && !customStrength) {
+      block.find('[data-range="strength"], [data-v11ad-key="strength"]').val(defaultStrength(field.value));
+    }
+    if (field.dataset.range) getFieldByKey(block[0], key).value = field.value;
+    else if (field.type === "number") block.find('[data-range="' + key + '"]').val(field.value);
+    if (key === "refractLight") return;
+    if (key === "texture") {
+      clearTimeout(timeout);
+      if (event.type === "input") {
+        timeout = setTimeout(schedule, 220);
+        return;
+      }
+    }
+    if (key === "duration" && event.type === "input" && !overlay?._raf) restart = true;
+    if (key === "strength" && !open) open = true;
+    schedule();
+  });
+  block.find(".uad-browse").on("click", () => {
+    if (picker?.rendered) return picker.bringToTop();
+    picker = new DoorCollection(input[0]);
+    picker.render(true);
+  });
+  play.on("click", () => {
+    restart = true;
+    schedule();
+  });
+  html.find('[name="ds"]').on("change.uad", event => {
+    open = Number(event.currentTarget.value) === stateOpen();
+    reset();
+    schedule();
+  });
+  doors.on("change.uad", () => {
+    if (!isDoorFormValue(doors.val())) reset();
+  });
+  // Tagger inserts its live fieldset before the submit button, sometimes
+  // after this render hook. Move the same node so its hidden field and listeners survive.
+  const footer = block.closest("form").children("footer.form-footer")[0];
+  const moveTags = () => {
+    const tags = footer?.querySelector("fieldset.tagger");
+    const content = block.closest(".uad-scroll, .tab[data-tab='basic']")[0];
+    if (tags && content) content.append(tags);
+  };
+  const observer = new MutationObserver(moveTags);
+  if (footer) {
+    moveTags();
+    observer.observe(footer, { childList: true });
+  }
+  editors.set(app, () => {
+    observer.disconnect();
+    disposed = true;
+    reset();
+    if (picker?.rendered) picker.close();
+    editors.delete(app);
+  });
+}
+
+function slider(cfg, key, min, max, step, unit, rangeMin = min, rangeMax = max, tick = step) {
+  return `<div class="form-group uad-slider">
+    <label>${RU[key]}</label>
+    <input type="range" aria-label="${RU[key]}" data-range="${key}" min="${rangeMin}" max="${rangeMax}" step="${tick}" value="${cfg[key]}">
+    <input type="number" aria-label="${RU[key]}" ${inputAttrs(key)} min="${min}" max="${max}" step="${step}" value="${cfg[key]}">
+    <span>${unit}</span>
+  </div>`;
+}
+
 function renderWallConfig(app, html) {
+  editors.get(app)?.();
   patchWallConfig();
   const document = getWallDocument(app.object);
   if (!document) return;
@@ -1929,6 +2101,7 @@ function renderWallConfig(app, html) {
 
   $html.find(".v11ad-wall-config").remove();
 
+  const grid = Math.round(canvas?.grid?.size || 100);
   const block = $(`
     <fieldset class="v11ad-wall-config">
       <legend>${RU.title}</legend>
@@ -1948,20 +2121,20 @@ function renderWallConfig(app, html) {
       <div class="form-group stacked">
         <label>${RU.texture}</label>
         <div class="v11ad-file-row">
+          <button type="button" class="uad-browse"><i class="fas fa-th-large"></i> Коллекция</button>
           <input type="text" ${inputAttrs("texture")} value="${escapeHTML(cfg.texture)}">
           <button type="button" class="v11ad-file-picker" title="${RU.choose}"><i class="fas fa-file-import"></i></button>
         </div>
       </div>
 
       <div class="form-group">
-        <label>${RU.offsetX}</label>
-        <input type="number" ${inputAttrs("offsetX")} min="-10000" max="10000" step="1" value="${cfg.offsetX}">
+        <label>Предпросмотр</label>
+        <button type="button" class="uad-play" title="Проверить анимацию"><i class="fas fa-play"></i> Открыть / закрыть</button>
       </div>
-
-      <div class="form-group">
-        <label>${RU.offsetY}</label>
-        <input type="number" ${inputAttrs("offsetY")} min="-10000" max="10000" step="1" value="${cfg.offsetY}">
-      </div>
+      ${slider(cfg, "offsetX", -10000, 10000, 1, "пкс", -grid, grid)}
+      ${slider(cfg, "offsetY", -10000, 10000, 1, "пкс", -grid, grid)}
+      ${slider(cfg, "scaleX", 10, 300, 1, "%")}
+      ${slider(cfg, "scaleY", 10, 300, 1, "%")}
 
       <div class="form-group">
         <label>${RU.flip}</label>
@@ -1973,10 +2146,7 @@ function renderWallConfig(app, html) {
         <input type="checkbox" ${inputAttrs("double")} value="true" ${checked(cfg.double)}>
       </div>
 
-      <div class="form-group">
-        <label>${RU.duration}</label>
-        <input type="number" ${inputAttrs("duration")} min="0" max="10000" step="50" value="${cfg.duration}">
-      </div>
+      ${slider(cfg, "duration", 0, 10000, 1, "мс", 0, 10000, 50)}
 
       <div class="form-group">
         <label>${RU.direction}</label>
@@ -1986,10 +2156,7 @@ function renderWallConfig(app, html) {
         </select>
       </div>
 
-      <div class="form-group">
-        <label>${RU.strength}</label>
-        <input type="number" ${inputAttrs("strength")} min="0" max="3" step="0.05" value="${cfg.strength}">
-      </div>
+      ${slider(cfg, "strength", 0, 3, 0.05, "×")}
 
       <div class="form-group">
         <label>${RU.refractLight}</label>
@@ -2004,7 +2171,7 @@ function renderWallConfig(app, html) {
     new FilePicker({
       type: "imagevideo",
       current: input.val(),
-      callback: (path) => input.val(path)
+      callback: (path) => input.val(path).trigger("change")
     }).render(true);
   });
 
@@ -2030,12 +2197,14 @@ function renderWallConfig(app, html) {
   };
 
   doorFields.on(`change.${MODULE_ID} input.${MODULE_ID}`, updateDoorVisibility);
-  doorFields.on(`change.${MODULE_ID}`, () => {
-    if (Number(doorFields.first().val()) !== WINDOW_FORM_VALUE) return;
-    const sound = $html.find('[name="doorSound"]');
-    if (!sound.val()) sound.val(WINDOW_SOUND);
-  });
+  groupSounds($html, doorFields);
   updateDoorVisibility();
+  const form = block.closest("form");
+  // Preserve direct tab children for Lock & Key and Monk's Active Tile Triggers.
+  if (!form.children(".uad-scroll, .tab, .sheet-tabs").length) {
+    form.children().not("footer, button[type=submit]").wrapAll('<div class="uad-scroll"></div>');
+  }
+  attachEditor(app, document, block, doorFields, $html);
 }
 
 Hooks.once("init", () => {
@@ -2077,6 +2246,7 @@ Hooks.once("ready", () => {
 });
 
 Hooks.on("renderWallConfig", renderWallConfig);
+Hooks.on("closeWallConfig", app => editors.get(app)?.());
 
 Hooks.on("getSceneControlButtons", (controls) => {
   if (!game.user.isGM) return;
@@ -2099,7 +2269,10 @@ Hooks.on("canvasReady", () => {
   manager.refreshLevelVisibility();
   refreshSceneDoorLightTool();
 });
-Hooks.on("canvasTearDown", () => manager.clear());
+Hooks.on("canvasTearDown", () => {
+  for (const dispose of editors.values()) dispose();
+  manager.clear();
+});
 
 Hooks.on("createWall", (document) => {
   if (!isCurrentCanvasSceneDocument(document)) return;

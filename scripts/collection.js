@@ -1,0 +1,216 @@
+import { catalog } from "./catalog.js";
+
+export const textureBase = "modules/universal-animated-doors/textures/fa/";
+const src = item => textureBase + item.id + ".png";
+const span = n => n + (n === 1 ? " клетка" : " клетки");
+const colors = {
+  Ashen: "Пепельный", Light: "Светлый", Dark: "Тёмный", Walnut: "Орех", Red: "Красный",
+  Gray: "Серый", Rusty: "Ржавчина", Black: "Чёрный", Redrock: "Красный камень",
+  Earthy: "Землистый", Slate: "Сланец", Sandstone: "Песчаник", Volcanic: "Вулканический",
+  Blue: "Синий", Green: "Зелёный", Purple: "Фиолетовый", Brass: "Латунь", Frosty: "Иней"
+};
+const woods = {
+  Ashen: "Пепельное дерево", Light: "Светлое дерево", Dark: "Тёмное дерево",
+  Red: "Красное дерево", Walnut: "Орех", Frosty: "Дерево в инее", Wooden: "Дерево катакомб"
+};
+const woodType = item => item.name.split(" ").find(word => Object.hasOwn(woods, word));
+
+function caption(item) {
+  const tokens = item.name.split(" ");
+  const tint = tokens.map(t => colors[t]).filter(Boolean).join(" / ");
+  const variant = tokens.filter(t => /^[A-Z]\d?$/.test(t)).join(" ");
+  const style = /Double/.test(item.name) ? "Двойная" : /Curved/.test(item.name) ? "Изогнутая" : "";
+  return [style, tint, variant].filter(Boolean).join(" ") || item.name;
+}
+
+// v11 otherwise moves the window up when resizing against the bottom edge.
+export function boundResize(app, options = {}) {
+  const next = { ...options };
+  const { top, left, scale } = app.position;
+  const zoom = options.scale || scale || 1;
+  if (Number.isFinite(top) && !Number.isFinite(next.top) && Number.isFinite(next.height)) {
+    next.height = Math.min(next.height, Math.floor((innerHeight - top) / zoom));
+  }
+  if (Number.isFinite(left) && !Number.isFinite(next.left) && Number.isFinite(next.width)) {
+    next.width = Math.min(next.width, Math.floor((innerWidth - left) / zoom));
+  }
+  return next;
+}
+
+export class DoorCollection extends Application {
+  setPosition(options) {
+    return super.setPosition(boundResize(this, options));
+  }
+
+  constructor(input) {
+    super({
+      title: "Коллекция дверей FA", classes: ["uad-collection", "uad-window"],
+      width: Math.min(800, innerWidth - 24), height: Math.min(745, innerHeight - 36),
+      resizable: true
+    });
+    this.input = input;
+  }
+
+  async _renderInner() {
+    return $(`<section class="uad-library">
+      <div class="uad-filters">
+        <label>Материал<select data-filter="material"><option value="">Все материалы</option></select></label>
+        <label>Вид<select data-filter="type"><option value="">Все виды</option></select></label>
+        <label>Ширина<select data-filter="size"><option value="">Все размеры</option></select></label>
+        <button type="button" title="Сбросить фильтры" aria-label="Сбросить фильтры"><i class="fas fa-rotate-left"></i></button>
+      </div>
+      <figure><img alt=""><figcaption></figcaption></figure>
+      <div class="uad-results"></div>
+      <div class="uad-bottom"><output></output><input type="search" placeholder="Поиск по названию или цвету" aria-label="Поиск"></div>
+    </section>`);
+  }
+
+  activateListeners(html) {
+    super.activateListeners(html);
+    const root = html[0].matches(".uad-library") ? html[0] : html[0].querySelector(".uad-library");
+    const [material, type, size] = root.querySelectorAll("select");
+    const search = root.querySelector("input");
+    const results = root.querySelector(".uad-results");
+    const preview = root.querySelector("figure");
+    const selected = this.input.value;
+    const group = document.createElement("optgroup");
+    group.label = "Дерево";
+    group.append(new Option("Все деревянные", "Дерево"));
+    for (const [key, label] of Object.entries(woods)) group.append(new Option(label, key));
+    material.append(group);
+    for (const mat of new Set(catalog.flatMap(item => item.mats))) {
+      if (mat !== "Дерево") material.add(new Option(mat, mat));
+    }
+    for (const kind of new Set(catalog.map(item => item.category))) type.add(new Option(kind, kind));
+    for (const n of new Set(catalog.map(item => item.cells))) size.add(new Option(span(n), n));
+
+    const show = item => {
+      preview.querySelector("img").src = src(item);
+      preview.querySelector("figcaption").textContent = [item.name, item.mats.join(" / "), span(item.cells)].join(" · ");
+    };
+    const refresh = () => {
+      const query = search.value.toLowerCase().replaceAll("ё", "е").trim();
+      const items = catalog.filter(item =>
+        (!material.value || item.mats.includes(material.value) || woodType(item) === material.value) &&
+        (!type.value || item.category === type.value) &&
+        (!size.value || item.cells === Number(size.value)) &&
+        (!query || [item.name, item.category, ...item.mats, caption(item)].join(" ").toLowerCase().replaceAll("ё","е").includes(query)));
+      results.replaceChildren();
+      results.scrollTop = 0;
+      root.querySelector("output").textContent = "Текстуры: " + items.length + " / " + catalog.length;
+      preview.hidden = !items.length;
+      if (!items.length) {
+        results.textContent = "Нет подходящих дверей";
+        return;
+      }
+      show(items.find(item => src(item) === selected) || items[0]);
+      const fragment = document.createDocumentFragment();
+      let previous, grid;
+      for (const item of items) {
+        const heading = item.category + " · " + span(item.cells);
+        if (previous !== heading) {
+          const label = document.createElement("h3");
+          label.textContent = heading;
+          grid = document.createElement("div");
+          grid.className = "uad-grid";
+          fragment.append(label, grid);
+          previous = heading;
+        }
+        const button = document.createElement("button");
+        button.type = "button";
+        button.setAttribute("aria-label", item.name);
+        button.setAttribute("aria-pressed", String(src(item) === selected));
+        const icon = new Image();
+        icon.alt = "";
+        icon.loading = "lazy";
+        icon.decoding = "async";
+        icon.src = src(item);
+        button.append(icon, document.createTextNode(caption(item)));
+        button.onmouseenter = button.onfocus = () => show(item);
+        button.onclick = () => {
+          if (this.input.isConnected) $(this.input).val(src(item)).trigger("change");
+          this.close();
+        };
+        grid.append(button);
+      }
+      results.append(fragment);
+    };
+    root.querySelector(".uad-filters").onchange = search.oninput = refresh;
+    root.querySelector(".uad-filters button").onclick = () => {
+      material.value = type.value = size.value = search.value = "";
+      refresh();
+    };
+    refresh();
+    results.querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
+  }
+}
+
+function soundGroup(id) {
+  if (/^uadWindow/.test(id)) return "Окна";
+  if (/sliding/i.test(id)) return "Раздвижные";
+  if (/wood/i.test(id)) return "Деревянные";
+  if (/stone/i.test(id)) return "Каменные";
+  if (/jail|prison|gate/i.test(id)) return "Решётки и ворота";
+  if (/metal|industrial/i.test(id)) return "Металлические";
+  if (/futuristic/i.test(id)) return "Футуристические";
+  return "Другие";
+}
+
+// Keep the original named select and Foundry's native audio preview listener.
+export function groupSounds(html, doors) {
+  const sound = html.find('[name="doorSound"]')[0];
+  if (!sound) return;
+  const presets = Array.from(sound.options).filter(o => o.value);
+  const fields = sound.closest(".form-fields");
+  fields.classList.add("uad-sound-fields");
+  const category = document.createElement("select");
+  category.setAttribute("aria-label", "Категория звука");
+  category.add(new Option("Все двери", ""));
+  for (const name of new Set(presets.map(o => soundGroup(o.value)).filter(n => n !== "Окна")))
+    category.add(new Option(name, name));
+  category.add(new Option("Окна", "Окна"));
+  fields.prepend(category);
+  const windowMode = () => Number(doors.val()) === 3;
+  const initial = sound.value;
+  const label = fields.closest(".form-group")?.querySelector("label");
+  const soundLabel = () => {
+    if (label) label.textContent = category.value === "Окна" ? "Звук окна" : "Звук двери";
+  };
+  category.value = initial ? soundGroup(initial) : windowMode() ? "Окна" : "";
+  const fill = value => {
+    soundLabel();
+    sound.replaceChildren(new Option("Без звука", ""));
+    const groups = new Map();
+    for (const option of presets) {
+      const group = soundGroup(option.value);
+      if (category.value ? group !== category.value : group === "Окна") continue;
+      if (!groups.has(group)) {
+        const section = document.createElement("optgroup");
+        section.label = group;
+        groups.set(group, section);
+        sound.append(section);
+      }
+      groups.get(group).append(option);
+    }
+    sound.value = value;
+    if (sound.selectedIndex < 0) sound.selectedIndex = 0;
+  };
+  fill(initial);
+  category.onchange = () => {
+    const current = sound.value;
+    fill(current);
+    if (!sound.value && category.value && sound.options.length > 1) sound.selectedIndex = 1;
+    $(sound).trigger("change");
+  };
+  let wasWindow = windowMode();
+  const saved = new Map();
+  doors.on("change.uadSound", () => {
+    if (windowMode() === wasWindow) return;
+    saved.set(wasWindow, [category.value, sound.value]);
+    wasWindow = windowMode();
+    const [group, value] = saved.get(wasWindow) ?? (wasWindow ? ["Окна","uadWindowWood"] : ["",""]);
+    category.value = group;
+    fill(value);
+    $(sound).trigger("change");
+  });
+}
