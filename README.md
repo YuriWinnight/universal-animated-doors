@@ -1,7 +1,7 @@
 # Universal Animated Doors
 
-Foundry VTT v11 module that draws animated textured doors and moves temporary
-light-blocking walls with the door animation.
+Foundry VTT v11 module that draws animated textured doors with client-side
+light and sight blockers synchronized to each leaf.
 
 ## Install
 
@@ -21,6 +21,40 @@ For a manual installation or migration from the old module:
 
 Existing door flags from `v11-animated-doors` are still read, so configured
 doors keep their textures and animation settings after the package rename.
+
+## 0.8.6
+
+- Animated closing takes 400 ms, including in the preview. Opening uses the
+  configured duration. Zero still disables both. Light and sight follow the leaf.
+
+## 0.8.5
+
+- Closing now mirrors opening for token sight, illumination and lights granting
+  vision, including Levels line-of-sight checks. The moving leaf occludes the
+  view until the door lands. The fixed wall resumes blocking on the last frame.
+- Movement and sound still use the native door state. No new settings or edits
+  to scene restrictions. Doors with animated shadows disabled are unchanged.
+
+## 0.8.4
+
+- During closing, ordinary light follows the moving leaf until it reaches the
+  doorframe. Native sight, movement, sound and lights granting vision keep
+  their immediate restrictions. No door settings or scene walls are rewritten.
+- Restore the fixed doorway in the last frame and when interrupted, including
+  doors with custom texture offsets and widths. Opening timing is unchanged.
+
+## 0.8.3
+
+- Move the leaf and its shadow together before the v11 perception tick, with
+  eased acceleration and braking. Keep the final open-door blocker in place.
+- No temporary scene document writes during animation. The native door state
+  remains authoritative, including immediate sight blocking on close.
+- Check old and new segments against light radius, current light polygons,
+  unrestricted vision LOS and known Wall Height bounds. Update each affected
+  source at most once per tick across all doors. Foundry still handles its
+  normal door-state refresh and redraws the shared visibility mask as needed.
+- Only test intersections against nearby indexed walls and scene boundaries.
+  Keep cleanup for legacy temporary documents left by older versions.
 
 ## 0.8.2
 

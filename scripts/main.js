@@ -6,6 +6,7 @@ const PACKAGE_IDS = Object.freeze([MODULE_ID, ...LEGACY_MODULE_IDS]);
 const CLOSING_LIGHT_RESTORE_FLAG = "closingLightRestore";
 const DOOR_PRIMARY_SORT = -1;
 const DOOR_ELEVATION_OFFSET = 0.01;
+const CLOSING_DURATION_MS = 400;
 // UI-only value: v11 stores windows as regular doors with a module flag.
 const WINDOW_FORM_VALUE = 3;
 const WINDOW_SOUND = "uadWindowWood";
@@ -29,22 +30,6 @@ const DEFAULTS = Object.freeze({
 const DOOR_ANIMATIONS = ["none", "ascend", "descend", "slide", "swing", "swivel"];
 const DIRECTIONS = ["default", "reverse"];
 const CONFIG_FLAG_KEYS = ["enabled", "texture", "animation", "direction", "double", "flip", "duration", "strength", "refractLight", "offsetX", "offsetY", "scaleX", "scaleY"];
-const LIGHT_UPDATE_TARGETS = Object.freeze({
-  minMs: 16,
-  maxMs: 88,
-  samples: 32,
-  minLeadMs: 4,
-  maxLeadMs: 58,
-  latencyBudgetMs: 38,
-  criticalLatencyMs: 84,
-  frameBudgetMs: 24,
-  criticalFrameMs: 32,
-  adaptUp: 1.12,
-  criticalAdaptUp: 1.28,
-  adaptDown: 0.82,
-  recoverTicks: 8,
-  recoverMs: 220
-});
 
 const stateOpen = () => CONST?.WALL_DOOR_STATES?.OPEN ?? 1;
 const doorDoor = () => CONST?.WALL_DOOR_TYPES?.DOOR ?? 1;
@@ -205,8 +190,8 @@ function lerpAngle(from, to, t) {
   return from + normalizeAngle(to - from) * t;
 }
 
-function easeOutCubic(t) {
-  return 1 - Math.pow(1 - t, 3);
+function easeDoor(t) {
+  return t * t * (3 - 2 * t);
 }
 
 function getWallDocument(wall) {
@@ -702,7 +687,7 @@ function textureSlice(texture, part) {
 class AnimatedDoorOverlay {
   constructor(document, cfg, texture, { initialOpen = isOpenDocument(document), preview = false } = {}) {
     this.preview = preview;
-    this.restingWalls = [];
+    this.shadows = [];
     this.document = document;
     this.cfg = cfg;
     this.texture = texture;
@@ -715,7 +700,6 @@ class AnimatedDoorOverlay {
     this.root.interactiveChildren = false;
     this.root.eventMode = "none";
     this.panels = [];
-    this._raf = null;
     this._destroyed = false;
     this.updateSort();
     this.updateTextureOffset();
@@ -725,11 +709,9 @@ class AnimatedDoorOverlay {
   }
 
   destroy() {
-    if (!this.preview) lightBender?.stop?.(this.document?.id);
-    this.clearOpenShadow();
     this._destroyed = true;
-    if (this._raf) cancelAnimationFrame(this._raf);
-    this._raf = null;
+    lightBender.stop(this);
+    this.clearShadow();
     this.root.destroy({ children: true });
   }
 
@@ -935,116 +917,86 @@ class AnimatedDoorOverlay {
     return targets;
   }
 
-  // The moving walls are removed by the GM. Keep the final hinge geometry in
-  // each client's v11 wall index, never in the scene's embedded documents.
-  holdOpenShadow(open, targets) {
-    if (!open || this.preview || !isOpenDocument(this.document) || !this.cfg.refractLight) return;
-    if (!["swing", "swivel", "slide"].includes(this.cfg.animation)) return;
-    if (!canvas?.ready || !isCurrentCanvasSceneDocument(this.document)) return;
-    const tree = canvas.walls?.quadtree;
-    const light = lightBender.getSourceLightData(this.document);
-    if (!tree || !lightBender.hasBlockingLight(light)) return;
+  // Only light and sight follow the leaf. The real door controls passage and sound.
+  syncShadow(moving, open) {
+    if (this.preview || this.shadowFailed) return;
+    const keep = open && ["swing", "swivel", "slide"].includes(this.cfg.animation);
+    const tree = canvas?.walls?.quadtree;
+    if ((!moving && !keep) || !this.cfg.refractLight || !tree || !canvas.ready ||
+        !isCurrentCanvasSceneDocument(this.document)) {
+      this.clearShadow();
+      return;
+    }
+    const light = this.shadowLight;
+    if (!lightBender.hasBlockingLight(light)) return;
     try {
-      const cls = getDocumentClass("Wall");
-      for (const segment of this.getFrameSegments(targets)) {
-        const data = lightBender.wallDataForSegment(this.document, segment, light);
-        data._id = foundry.utils.randomID();
-        if (this.document.threshold) data.threshold = foundry.utils.deepClone(this.document.threshold);
-        const wall = new Wall(new cls(data, {parent: canvas.scene}));
-        this.restingWalls.push({tree, wall});
-        tree.insert({r: wall.bounds, t: wall});
-        wall.updateIntersections();
+      const segments = this.getCurrentSegments();
+      while (this.shadows.length > segments.length) lightBender.release(this.shadows.pop());
+      for (let i = 0; i < segments.length; i++) {
+        const coords = roundedSegment(segments[i]);
+        if (!this.shadows[i]) this.shadows[i] = lightBender.create(this.document, coords, light, tree);
+        lightBender.place(this.shadows[i], coords);
       }
-      if (this.restingWalls.length) this.refreshShadow();
     } catch (error) {
-      this.clearOpenShadow();
-      debug("Could not place open-door shadow", error);
+      this.shadowFailed = true;
+      this.clearShadow();
+      console.warn(MODULE_ID + " | Local shadow unavailable", error);
     }
   }
 
-  clearOpenShadow() {
-    if (!this.restingWalls.length) return;
-    for (const {tree, wall} of this.restingWalls.splice(0)) {
-      tree.remove(wall);
-      for (const other of wall.intersectsWith.keys()) other.intersectsWith.delete(wall);
-      wall.intersectsWith.clear();
-      wall.destroy();
-    }
-    this.refreshShadow();
-  }
-
-  refreshShadow() {
-    if (canvas?.ready && isCurrentCanvasSceneDocument(this.document)) {
-      canvas.perception?.update({ initializeLighting: true, initializeVision: true });
-    }
+  clearShadow() {
+    lightBender.finishClosing(this);
+    for (const entry of this.shadows.splice(0)) lightBender.release(entry);
   }
 
   applyState(open, animate = true) {
-    this.clearOpenShadow();
     if (this._destroyed) return;
-    if (this._raf) cancelAnimationFrame(this._raf);
-    this._raf = null;
-
+    const closing = this.open === true && !open;
+    this.open = open;
+    lightBender.stop(this);
+    this.clearShadow();
+    this.shadowFailed = false;
+    this.shadowLight = lightBender.getSourceLightData(this.document);
     const targets = this.getTargets(open);
     const duration = animate ? Math.max(0, this.cfg.duration) : 0;
-
     if (!duration) {
-      if (!this.preview) lightBender?.stop?.(this.document?.id);
       for (const target of targets) {
-        target.panel.container.position.set(target.x, target.y);
-        target.panel.container.rotation = target.rotation;
-        target.panel.container.alpha = target.alpha;
-        target.panel.container.scale.set(target.scale, target.scale);
+        const c = target.panel.container;
+        c.position.set(target.x, target.y);
+        c.rotation = target.rotation;
+        c.alpha = target.alpha;
+        c.scale.set(target.scale);
       }
-      this.holdOpenShadow(open, targets);
+      this.syncShadow(false, open);
       return;
     }
 
-    const starts = targets.map((target) => ({
-      panel: target.panel,
-      x: target.panel.container.x,
-      y: target.panel.container.y,
-      rotation: target.panel.container.rotation,
-      alpha: target.panel.container.alpha,
-      scale: target.panel.container.scale.x || 1
+    const starts = targets.map(({panel: {container: c}}) => ({
+      x: c.x, y: c.y, rotation: c.rotation, alpha: c.alpha, scale: c.scale.x
     }));
-
-    const start = performance.now();
-    let last = start, progress = 0;
-
-    if (!this.preview && this.cfg.refractLight) {
-      lightBender?.start?.(this.document, this, { duration, closing: !open, starts, targets, startedAt: start });
-    } else if (!this.preview) {
-      lightBender?.stop?.(this.document?.id);
+    // Install the initial blocker before v11 processes the door-state change.
+    this.syncShadow(true, open);
+    if (closing && this.shadows.some(entry => entry.indexed)) {
+      lightBender.beginClosing(this);
     }
-
-    const step = (now) => {
-      if (this._destroyed) return;
-      // In preview the duration can change during playback without rewinding.
-      progress += Math.max(0, now - last) / Math.max(1, this.preview ? this.cfg.duration : duration);
+    let last = performance.now(), progress = 0;
+    lightBender.animate(this, now => {
+      const configured = this.preview ? this.cfg.duration : duration;
+      const durationMs = closing && configured > 0 ? CLOSING_DURATION_MS : configured;
+      progress += Math.max(0, now - last) / Math.max(1, durationMs);
       last = Math.max(last, now);
-      const rawT = Math.min(1, progress);
-      const t = easeOutCubic(rawT);
-
-      for (let i = 0; i < targets.length; i += 1) {
-        const target = targets[i];
-        const from = starts[i];
-        const container = target.panel.container;
-        container.position.set(lerp(from.x, target.x, t), lerp(from.y, target.y, t));
-        container.rotation = lerpAngle(from.rotation, target.rotation, t);
-        container.alpha = lerp(from.alpha, target.alpha, t);
-        const scale = lerp(from.scale, target.scale, t);
-        container.scale.set(scale, scale);
+      const moving = progress < 1;
+      const t = easeDoor(Math.min(1, progress));
+      for (let i = 0; i < targets.length; i++) {
+        const target = targets[i], from = starts[i], c = target.panel.container;
+        c.position.set(lerp(from.x, target.x, t), lerp(from.y, target.y, t));
+        c.rotation = lerpAngle(from.rotation, target.rotation, t);
+        c.alpha = lerp(from.alpha, target.alpha, t);
+        c.scale.set(lerp(from.scale, target.scale, t));
       }
-
-      if (rawT < 1) this._raf = requestAnimationFrame(step);
-      else {
-        this._raf = null;
-        this.holdOpenShadow(open, targets);
-      }
-    };
-
-    this._raf = requestAnimationFrame(step);
+      this.syncShadow(moving, open);
+      return moving;
+    });
   }
 
   getPanelSegment(panel, frame) {
@@ -1080,22 +1032,6 @@ class AnimatedDoorOverlay {
     return segments;
   }
 
-  getSegmentsAt(starts, targets, rawT) {
-    const progress = Math.min(1, Math.max(0, Number(rawT) || 0));
-    const t = easeOutCubic(progress);
-
-    return this.getFrameSegments(targets.map((target, index) => {
-      const from = starts[index] ?? target;
-      return {
-        panel: target.panel,
-        x: lerp(from.x, target.x, t),
-        y: lerp(from.y, target.y, t),
-        rotation: lerpAngle(from.rotation, target.rotation, t),
-        scale: lerp(from.scale ?? 1, target.scale ?? 1, t)
-      };
-    }));
-  }
-
   getCurrentSegments() {
     return this.getFrameSegments(this.panels.map((panel) => {
       const container = panel.container;
@@ -1112,9 +1048,54 @@ class AnimatedDoorOverlay {
   }
 }
 
+// Test both the old and new segments against the previous illuminated area.
+// The old segment may be the very edge hiding the area about to be revealed.
+// Vision LOS extends beyond darkvision range, unlike a lamp's finite radius.
+function touchesSource(source, {c: [x, y, x1, y1], height}, vision) {
+  // Match Wall Height's inclusion check only when its source bounds are known.
+  if (height && source.object) {
+    const {b, t} = source.object;
+    if (Number.isFinite(b) && Number.isFinite(t) &&
+        (b < (height.bottom ?? -Infinity) || t > (height.top ?? Infinity))) return false;
+  }
+  const dx = x1 - x, dy = y1 - y;
+  const length2 = dx * dx + dy * dy;
+  if (!length2) return true;
+  if (!vision && Number.isFinite(source.radius)) {
+    const t = Math.max(0, Math.min(1, ((source.x - x) * dx + (source.y - y) * dy) / length2));
+    if ((x + dx * t - source.x) ** 2 + (y + dy * t - source.y) ** 2 > (source.radius + 2) ** 2) return false;
+  }
+  const shape = vision ? source.los : source.shape;
+  const points = shape?.points;
+  if (!points || points.length < 6 || !shape.contains) return true;
+  if (shape.contains(x, y) || shape.contains(x1, y1)) return true;
+
+  // A segment can cross a narrow beam with both ends outside. Clip each
+  // polygon edge to a 2 px strip around the leaf, allowing for v11 rounding.
+  const pad = 2 * Math.sqrt(length2);
+  let u = (points[0] - x) * dx + (points[1] - y) * dy;
+  let v = (points[0] - x) * dy - (points[1] - y) * dx;
+  for (let i = points.length - 2; i >= 0; i -= 2) {
+    const ax = points[i] - x, ay = points[i + 1] - y;
+    const a = ax * dx + ay * dy, b = ax * dy - ay * dx;
+    if (Math.min(a, u) <= length2 + pad && Math.max(a, u) >= -pad &&
+        Math.min(b, v) <= pad && Math.max(b, v) >= -pad) {
+      const t = a === u ? 0 : Math.max(0, Math.min(1, (-pad - a) / (u - a)));
+      const s = a === u ? 1 : Math.max(0, Math.min(1, (length2 + pad - a) / (u - a)));
+      const left = b + t * (v - b), right = b + s * (v - b);
+      if (Math.min(left, right) <= pad && Math.max(left, right) >= -pad) return true;
+    }
+    u = a;
+    v = b;
+  }
+  return false;
+}
+
 class AnimatedDoorLightBender {
   constructor() {
     this.active = new Map();
+    this.closing = new Set();
+    this.dirty = [];
     this.ignoredSourceUpdates = new Set();
   }
 
@@ -1139,185 +1120,199 @@ class AnimatedDoorLightBender {
     return this.normalizeLightData(flagged ?? document, document);
   }
 
-  updateIntervalForDuration(duration) {
-    const safeDuration = Math.max(1, Number(duration) || 1);
-    const interval = Math.round(safeDuration / LIGHT_UPDATE_TARGETS.samples);
-    return this.clampUpdateInterval(interval);
+  // v11 closes the real wall before the first animation frame. Use the same
+  // leaf geometry as opening until the last frame, without editing the document.
+  installClosingFilters() {
+    if (this.filterInstalled) return;
+    const backends = CONFIG.Canvas?.polygonBackends;
+    const closing = this.closing;
+    for (const backend of new Set([backends?.light, backends?.sight])) {
+      const getWalls = backend?.prototype?._getWalls;
+      if (typeof getWalls !== "function") continue;
+      backend.prototype._getWalls = function (...args) {
+        const walls = getWalls.apply(this, args);
+        if (closing.size && (this.config.type === "light" || this.config.type === "sight")) {
+          for (const wall of closing) walls.delete(wall);
+        }
+        return walls;
+      };
+      this.filterInstalled = true;
+    }
+
+    // Levels also queries the wall index directly for 3D token visibility.
+    const handler = CONFIG.Levels?.handlers?.SightHandler;
+    const ignore = handler?.shouldIgnoreWall;
+    if (this.filterInstalled && typeof ignore === "function") {
+      handler.shouldIgnoreWall = function (wall, type, ...args) {
+        if ((type === 0 || type === 3) && closing.has(wall)) return true;
+        return ignore.call(this, wall, type, ...args);
+      };
+    }
   }
 
-  clampUpdateInterval(value) {
-    const number = Number(value);
-    if (!Number.isFinite(number)) return LIGHT_UPDATE_TARGETS.minMs;
-    return Math.max(LIGHT_UPDATE_TARGETS.minMs, Math.min(LIGHT_UPDATE_TARGETS.maxMs, number));
+  beginClosing(overlay) {
+    if (!this.filterInstalled || overlay.preview) return;
+    const wall = overlay.document.object;
+    if (!wall || wall.scene !== canvas.scene || wall.isOpen) return;
+    overlay.closingWall = wall;
+    this.closing.add(wall);
+    this.markDirty(wall);
   }
 
-  adaptIntervalForLoad(state, { latency = null, frameGap = null } = {}) {
-    if (!state) return;
+  finishClosing(overlay) {
+    const wall = overlay.closingWall;
+    if (!wall) return;
+    overlay.closingWall = null;
+    this.closing.delete(wall);
+    // The real doorway can be wider than, or offset from, the artwork.
+    // Recheck lamps touching it even if the last moving segment missed them.
+    this.markDirty(wall);
+  }
 
-    const now = performance.now();
-    const baseInterval = Number(state.baseIntervalMs) || LIGHT_UPDATE_TARGETS.minMs;
-    const interval = Number(state.intervalMs) || baseInterval;
-    const latencyOver = Number.isFinite(latency) && latency > LIGHT_UPDATE_TARGETS.latencyBudgetMs;
-    const latencyCritical = Number.isFinite(latency) && latency > LIGHT_UPDATE_TARGETS.criticalLatencyMs;
-    const frameOver = Number.isFinite(frameGap) && frameGap > LIGHT_UPDATE_TARGETS.frameBudgetMs;
-    const frameCritical = Number.isFinite(frameGap) && frameGap > LIGHT_UPDATE_TARGETS.criticalFrameMs;
-
-    if (latencyOver || frameOver) {
-      const observed = Math.max(
-        Number.isFinite(latency) ? latency : 0,
-        Number.isFinite(frameGap) ? frameGap : 0,
-        interval
-      );
-      const critical = latencyCritical || frameCritical;
-      state.loadStrikes = (state.loadStrikes || 0) + 1;
-      state.lastLoadAt = now;
-      if (!critical && state.loadStrikes < 3) return;
-
-      const multiplier = critical ? LIGHT_UPDATE_TARGETS.criticalAdaptUp : LIGHT_UPDATE_TARGETS.adaptUp;
-      const observedTarget = critical ? observed * 1.1 : interval;
-      const nextInterval = this.clampUpdateInterval(Math.max(interval * multiplier, observedTarget));
-      if (nextInterval > interval) {
-        const lastSentAt = Number(state.lastUpdateSentAt) || 0;
-        if (lastSentAt) state.nextUpdateAt = Math.max(Number(state.nextUpdateAt) || 0, lastSentAt + nextInterval);
+  // One update before Foundry consumes PERCEPTION flags, independent of how
+  // many doors are moving. No network writes or idle ticker callbacks.
+  schedule() {
+    if (this.tick) return;
+    this.ticker = canvas?.app?.ticker;
+    this.tick = () => {
+      this.raf = null;
+      if (!canvas?.ready || this.scene !== canvas.scene) return this.stopAll();
+      const now = performance.now();
+      this.running = true;
+      try {
+        for (const [overlay, step] of this.active) {
+          try {
+            if (overlay._destroyed || !step(now)) this.active.delete(overlay);
+          } catch (error) {
+            this.active.delete(overlay);
+            overlay.clearShadow();
+            console.warn(MODULE_ID + " | Door animation stopped", error);
+          }
+        }
+        this.flush();
+      } catch (error) {
+        console.warn(MODULE_ID + " | Shadow refresh failed", error);
+        this.fullRefresh();
+      } finally {
+        this.running = false;
+        if (!this.active.size && !this.dirty.length) this.unschedule();
+        else if (!this.ticker) this.raf = requestAnimationFrame(this.tick);
       }
-      state.intervalMs = nextInterval;
-      state.stableLightTicks = 0;
-      return;
+    };
+    this.scene = canvas.scene;
+    if (this.ticker) this.ticker.add(this.tick, undefined, (PIXI.UPDATE_PRIORITY.PERCEPTION ?? 2) + 1);
+    else this.raf = requestAnimationFrame(this.tick);
+  }
+
+  unschedule() {
+    if (this.tick && this.ticker) this.ticker.remove(this.tick);
+    if (this.raf) cancelAnimationFrame(this.raf);
+    this.tick = this.raf = this.ticker = this.scene = null;
+  }
+
+  animate(overlay, step) {
+    this.active.set(overlay, step);
+    this.schedule();
+  }
+
+  stop(overlay) {
+    this.active.delete(overlay);
+  }
+
+  markDirty(wall) {
+    if (!canvas?.ready || wall.scene !== canvas.scene) return;
+    const {c, light, sight} = wall.document;
+    const height = game.modules.get("wall-height")?.active && canvas.scene.flags?.["wall-height"]?.advancedVision !== false
+      ? wall.document.flags["wall-height"] : null;
+    this.dirty.push({c: c.slice(), light, sight, height});
+    if (!this.running) this.schedule();
+  }
+
+  create(document, coords, light, tree) {
+    const data = this.wallDataForSegment(document, coords, light);
+    data._id = foundry.utils.randomID();
+    if (document.threshold) data.threshold = foundry.utils.deepClone(document.threshold);
+    const cls = getDocumentClass("Wall");
+    const wall = new Wall(new cls(data, {parent: canvas.scene}));
+    return {tree, wall, indexed: null};
+  }
+
+  detach(entry) {
+    const {wall, indexed, tree} = entry;
+    if (indexed) this.markDirty(wall);
+    // v11 keeps the current leaf set on each inserted rectangle, including
+    // after a node split. Removing at the root would visit the entire tree.
+    if (indexed?.n?.size) {
+      for (const node of indexed.n) node.remove(wall);
+    } else if (indexed) tree.remove(wall);
+    entry.indexed = null;
+    for (const other of wall.intersectsWith.keys()) other.intersectsWith.delete(wall);
+    wall.intersectsWith.clear();
+  }
+
+  place(entry, coords) {
+    const {wall, tree} = entry;
+    if (entry.indexed && sameCoords(coords, wall.document.c)) return;
+    this.detach(entry);
+    if (coords[0] === coords[2] && coords[1] === coords[3]) return;
+
+    // Only the unsaved shadow is mutable. Refresh v11's two vertex caches
+    // without calling Wall._onUpdate (which rebuilds the entire scene).
+    if (!sameCoords(coords, wall.document.c)) {
+      const Vertex = wall.A.constructor;
+      wall.document.c.splice(0, 4, ...coords);
+      wall.vertices.a = new Vertex(coords[0], coords[1]);
+      wall.vertices.b = new Vertex(coords[2], coords[3]);
+      wall.wallKeys.clear();
+      wall.wallKeys.add(wall.A.key).add(wall.B.key);
     }
-
-    state.loadStrikes = 0;
-    state.stableLightTicks = (state.stableLightTicks || 0) + 1;
-    const lastLoadAt = Number(state.lastLoadAt) || 0;
-    const lastRecoverAt = Number(state.lastRecoverAt) || 0;
-    const canRecover = (!lastLoadAt || now - lastLoadAt >= LIGHT_UPDATE_TARGETS.recoverMs)
-      && (!lastRecoverAt || now - lastRecoverAt >= LIGHT_UPDATE_TARGETS.recoverMs);
-
-    if (canRecover && state.stableLightTicks >= LIGHT_UPDATE_TARGETS.recoverTicks && interval > baseInterval) {
-      state.intervalMs = Math.max(baseInterval, this.clampUpdateInterval(interval * LIGHT_UPDATE_TARGETS.adaptDown));
-      state.stableLightTicks = 0;
-      state.lastRecoverAt = now;
-    }
+    const bounds = wall.bounds;
+    for (const other of tree.getObjects(bounds.clone().pad(1))) wall._identifyIntersectionsWith(other);
+    const {outerBounds, innerBounds} = canvas.walls;
+    for (const other of outerBounds) wall._identifyIntersectionsWith(other);
+    if (innerBounds !== outerBounds) for (const other of innerBounds) wall._identifyIntersectionsWith(other);
+    entry.indexed = {t: wall, r: bounds};
+    tree.insert(entry.indexed);
+    this.markDirty(wall);
   }
 
-  updateLeadForState(state) {
-    const interval = Number(state?.intervalMs) || LIGHT_UPDATE_TARGETS.minMs;
-    const latency = Number.isFinite(state?.updateLatencyMs) ? state.updateLatencyMs : interval;
-    return Math.min(
-      LIGHT_UPDATE_TARGETS.maxLeadMs,
-      Math.max(LIGHT_UPDATE_TARGETS.minLeadMs, Math.round((interval * 0.25) + (latency * 0.7)))
-    );
+  release(entry) {
+    this.detach(entry);
+    entry.wall.destroy();
   }
 
-  // One clock and one outstanding request for all moving doors in this scene.
-  requestFrame() {
-    if (this.frame || !this.active.size) return;
-    this.frame = requestAnimationFrame(now => {
-      this.frame = null;
-      this.sampleFrame(now);
-      this.requestFrame();
-    });
+  fullRefresh() {
+    this.dirty.length = 0;
+    canvas.perception?.update({initializeLighting: true, initializeVision: true});
   }
 
-  sampleFrame(now) {
-    const scene = canvas?.scene;
-    const batch = [], sampled = [];
-    for (const [sourceId, state] of this.active) {
-      if (state.scene !== scene || !canvas?.ready || now >= state.end) {
-        this.stop(sourceId);
-        continue;
+  flush() {
+    if (!this.dirty.length) return;
+    const changes = this.dirty.splice(0);
+    const effects = canvas.effects, perception = canvas.perception;
+    if (!effects?.lightSources || !effects?.visionSources) return this.fullRefresh();
+    const flags = perception.renderFlags;
+    let changed = false;
+    for (const type of ["light", "sight"]) {
+      const vision = type === "sight";
+      if (flags?.has(vision ? "initializeVision" : "initializeLighting")) continue;
+      const segments = changes.filter(s => s[type]);
+      if (!segments.length) continue;
+      const sources = vision ? effects.visionSources : effects.lightSources;
+      // Some source providers remove and re-add entries during an update.
+      for (const source of Array.from(sources.values())) {
+        if (source.disabled || source.active === false || source.data?.walls === false || source === effects.globalLightSource) continue;
+        if (!segments.some(segment => touchesSource(source, segment, vision))) continue;
+        const obj = source.object;
+        const update = vision ? obj?.updateVisionSource : obj?.updateLightSource ?? obj?.updateSource;
+        if (typeof update !== "function") return this.fullRefresh();
+        update.call(obj, {defer: true});
+        changed = true;
       }
-      if (!state.ids.length) continue;
-      if (state.lastFrameAt !== null) {
-        const gap = now - state.lastFrameAt;
-        state.frameGapMs = state.frameGapMs ? lerp(state.frameGapMs, gap, 0.35) : gap;
-        this.adaptIntervalForLoad(state, { frameGap: state.frameGapMs });
-      }
-      state.lastFrameAt = now;
-      if (this.inFlight || now + 1 < state.nextUpdateAt) continue;
-      const at = Math.min(state.end, now + this.updateLeadForState(state));
-      const segments = this.getOverlaySegments(state.overlay, state.timeline, state.duration, at);
-      const updates = this.collectWallUpdates(state, segments);
-      if (!updates.length) continue;
-      state.lastUpdateSentAt = now;
-      state.nextUpdateAt = now + state.intervalMs;
-      sampled.push(state);
-      batch.push(...updates);
     }
-    if (!batch.length) return;
-    const sentAt = performance.now();
-    const request = Promise.resolve().then(() =>
-      scene.updateEmbeddedDocuments("Wall", batch, { render: false, diff: false })
-    ).catch(error => {
-      debug("Could not update temporary walls", error);
-      for (const state of sampled) state.lastCoords = [];
-    }).finally(() => {
-      const elapsed = performance.now() - sentAt;
-      if (this.inFlight === request) this.inFlight = null;
-      for (const state of sampled) {
-        state.request = null;
-        if (state.cleaning) continue;
-        state.updateLatencyMs = lerp(state.updateLatencyMs, elapsed, 0.35);
-        this.adaptIntervalForLoad(state, { latency: elapsed });
-      }
-    });
-    this.inFlight = request;
-    for (const state of sampled) state.request = request;
-  }
-
-  getOverlaySegments(overlay, timeline, duration, sampleAt) {
-    if (timeline && typeof overlay?.getSegmentsAt === "function") {
-      const rawT = duration > 0 ? (sampleAt - timeline.startedAt) / duration : 1;
-      return overlay.getSegmentsAt(timeline.starts, timeline.targets, rawT);
-    }
-
-    return overlay?.getCurrentSegments?.() ?? [];
-  }
-
-  collectWallUpdates(state, segments) {
-    if (!segments.length || !state.ids.length) return [];
-
-    const updates = [];
-    for (let index = 0; index < state.ids.length; index += 1) {
-      const id = state.ids[index];
-      const coords = roundedSegment(segments[index] ?? segments[segments.length - 1]);
-      if (!coords.every(Number.isFinite) || Math.hypot(coords[2] - coords[0], coords[3] - coords[1]) <= 1) continue;
-      if (sameCoords(coords, state.lastCoords[index])) continue;
-
-      state.lastCoords[index] = coords;
-      updates.push({ _id: id, c: coords });
-    }
-
-    return updates;
-  }
-
-  shouldRun(document, overlay, lightData = null) {
-    if (!canvas?.ready || !canvas?.scene || !document?.id || !overlay) return false;
-    if (!isResponsibleGM()) return false;
-    if (!isCurrentCanvasSceneDocument(document)) return false;
-    if (isTemporaryLightWall(document)) return false;
-
-    const cfg = overlay.cfg ?? readDoorConfig(document);
-    if (!cfg.refractLight || !cfg.duration || cfg.animation === "none") return false;
-
-    return this.hasBlockingLight(lightData ?? this.getSourceLightData(document));
-  }
-
-  shouldPrepareClosing(document, changes) {
-    if (!document?.id || !changes) return false;
-    if (!isResponsibleGM()) return false;
-    if (!isDoorDocument(document) || !isOpenDocument(document)) return false;
-    if (!Object.prototype.hasOwnProperty.call(changes, "ds")) return false;
-    return Number(changes.ds ?? 0) !== stateOpen();
-  }
-
-  prepareClosing(document, changes) {
-    if (!this.shouldPrepareClosing(document, changes)) return;
-
-    const cfg = readDoorConfig(document);
-    if (!cfg.refractLight || !cfg.duration || cfg.animation === "none") return;
-
-    const restore = this.normalizeLightData(document);
-    if (!this.hasBlockingLight(restore)) return;
+    // v11 re-triangulates the existing meshes in place. Only the visibility
+    // mask needs a redraw, not the full lighting, sound and roof pipelines.
+    if (changed && effects.visibility?.tokenVision !== false) perception.update({refreshVision: true});
   }
 
   shouldIgnoreSourceWallUpdate(document, changes = {}) {
@@ -1366,103 +1361,6 @@ class AnimatedDoorLightBender {
     };
   }
 
-  async start(document, overlay, { duration = 0, closing = false, starts = null, targets = null, startedAt = null } = {}) {
-    if (!document?.id) return;
-    const sourceId = document.id;
-    this.stop(sourceId);
-
-    const sourceLightData = this.getSourceLightData(document);
-    if (!this.shouldRun(document, overlay, sourceLightData)) return;
-
-    const scene = canvas.scene;
-    const token = foundry?.utils?.randomID?.() ?? `${Date.now()}-${Math.random()}`;
-    const durationMs = Math.max(0, Number(duration) || 0);
-    const intervalMs = this.updateIntervalForDuration(durationMs);
-    const animationStartedAt = Number.isFinite(Number(startedAt)) ? Number(startedAt) : performance.now();
-    const timeline = Array.isArray(starts) && starts.length && Array.isArray(targets) && targets.length
-      ? { starts, targets, startedAt: animationStartedAt }
-      : null;
-    const initialSegments = this.getOverlaySegments(overlay, timeline, durationMs, animationStartedAt);
-    if (!initialSegments.length) return;
-    const initialCoords = initialSegments.map(roundedSegment);
-
-    const state = {
-      token,
-      ids: [],
-      timer: null,
-      timeline, overlay, duration: durationMs,
-      end: animationStartedAt + durationMs,
-      nextUpdateAt: 0,
-      updateLatencyMs: intervalMs,
-      baseIntervalMs: intervalMs,
-      intervalMs,
-      stableLightTicks: 0,
-      loadStrikes: 0,
-      lastLoadAt: 0,
-      lastRecoverAt: 0,
-      lastUpdateSentAt: 0,
-      request: null,
-      lastFrameAt: null,
-      frameGapMs: null,
-      cleaning: false,
-      closing,
-      scene,
-      restore: null,
-      lastCoords: initialCoords.map((coords) => coords.slice())
-    };
-    this.active.set(sourceId, state);
-
-    try {
-      const created = await scene.createEmbeddedDocuments(
-        "Wall",
-        initialCoords.map((segment) => this.wallDataForSegment(document, segment, sourceLightData)),
-        { render: false }
-      );
-
-      if (this.active.get(sourceId)?.token !== token) {
-        const ids = created.map((wall) => wall.id).filter(Boolean);
-        if (ids.length) await scene.deleteEmbeddedDocuments("Wall", ids, { render: false });
-        return;
-      }
-
-      state.ids = created.map((wall) => wall.id).filter(Boolean);
-      // Safety timeout also cleans up when a background tab suspends rAF.
-      state.timer = setTimeout(() => {
-        if (this.active.get(sourceId) === state) this.stop(sourceId);
-      }, Math.max(0, state.end - performance.now()));
-      this.requestFrame();
-    } catch (error) {
-      debug("Could not start light refraction", error);
-      if (this.active.get(sourceId) === state) this.stop(sourceId);
-    }
-  }
-
-  stop(sourceId) {
-    const state = this.active.get(sourceId);
-    if (!state) return;
-
-    this.active.delete(sourceId);
-    state.cleaning = true;
-    if (state.timer) clearTimeout(state.timer);
-    if (!this.active.size && this.frame) {
-      cancelAnimationFrame(this.frame);
-      this.frame = null;
-    }
-    this.finishState(sourceId, state);
-  }
-
-  async finishState(sourceId, state) {
-    try {
-      if (state.request) await state.request;
-      const scene = state.scene ?? canvas?.scene;
-      if (state.ids?.length && scene) {
-        await scene.deleteEmbeddedDocuments("Wall", state.ids, { render: false });
-      }
-    } catch (error) {
-      debug("Could not finish light refraction cleanup", error);
-    }
-  }
-
   async cleanupScene() {
     if (!canvas?.scene || !isResponsibleGM()) return;
 
@@ -1493,7 +1391,10 @@ class AnimatedDoorLightBender {
   }
 
   stopAll() {
-    for (const sourceId of Array.from(this.active.keys())) this.stop(sourceId);
+    this.active.clear();
+    this.closing.clear();
+    this.dirty.length = 0;
+    this.unschedule();
   }
 }
 
@@ -1613,10 +1514,10 @@ class AnimatedDoorManager {
   }
 
   clear() {
-    lightBender.stopAll();
     for (const timer of this.secretHideTimers.values()) clearTimeout(timer);
     this.secretHideTimers.clear();
     for (const door of this.doors.values()) door.destroy();
+    lightBender.stopAll();
     this.doors.clear();
     this.loading.clear();
     if (this.ownsContainer && this.container && !this.container.destroyed) this.container.destroy({ children: true });
@@ -1662,18 +1563,15 @@ class AnimatedDoorManager {
       return;
     }
 
-    const container = this.ensureContainer();
-    if (!container) return;
-
-    const needsTexture = !existing || existing.cfg.texture !== cfg.texture;
-
-    if (!needsTexture) {
+    if (existing && existing.cfg.texture === cfg.texture) {
       existing.updateDocument(document, cfg);
       existing.applyState(isOpenDocument(document), animate);
       this.scheduleSecretHide(document, cfg, animate);
-      this.scheduleLayerOrderCheck();
+      if (existing.root.parent !== canvas.primary) this.scheduleLayerOrderCheck();
       return;
     }
+    const container = this.ensureContainer();
+    if (!container) return;
 
     const loadId = foundry.utils.randomID();
     this.loading.set(document.id, loadId);
@@ -2037,7 +1935,7 @@ function attachEditor(app, wall, block, doors, html) {
         return;
       }
     }
-    if (key === "duration" && event.type === "input" && !overlay?._raf) restart = true;
+    if (key === "duration" && event.type === "input" && !lightBender.active.has(overlay)) restart = true;
     if (key === "strength" && !open) open = true;
     schedule();
   });
@@ -2234,6 +2132,7 @@ Hooks.once("init", () => {
 
 Hooks.once("ready", () => {
   registerCoreDoorSounds();
+  lightBender.installClosingFilters();
 
   const module = game.modules.get(MODULE_ID);
   if (module) {
@@ -2280,12 +2179,7 @@ Hooks.on("createWall", (document) => {
   manager.refreshWall(document, { animate: false });
   refreshSceneDoorLightTool();
 });
-Hooks.on("preUpdateWall", (document, changes) => {
-  normalizeWindowUpdate(document, changes);
-  if (!isCurrentCanvasSceneDocument(document)) return;
-  if (isTemporaryLightWall(document)) return;
-  lightBender.prepareClosing(document, changes);
-});
+Hooks.on("preUpdateWall", normalizeWindowUpdate);
 Hooks.on("updateWall", (document, changes) => {
   if (!isCurrentCanvasSceneDocument(document)) return;
   if (isTemporaryLightWall(document)) return;
