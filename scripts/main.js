@@ -255,6 +255,16 @@ function isWindowDocument(document) {
 const changingDamage = new WeakSet();
 const brokenFrom = wall => wall.flags?.[MODULE_ID]?.brokenFrom;
 const isBroken = wall => Number.isInteger(brokenFrom(wall));
+
+function resolveDamage(document, cfg) {
+  cfg.broken = isBroken(document) && !isWindowDocument(document);
+  if (!cfg.broken) return null;
+  const fallback = automaticDamage(cfg.texture);
+  if (!cfg.brokenTexture && needsTwoRemnants(cfg.texture, fallback)) cfg.double = true;
+  cfg.texture = cfg.brokenTexture || fallback;
+  cfg.fallSide = document.flags[MODULE_ID].fallSide;
+  return fallback;
+}
 const BREAK_SOUNDS = {
   auto: "Автоподбор", wood: "Дерево", stone: "Камень", steel: "Сталь",
   glass: "Стекло", organic: "Органика", custom: "Свой файл", none: "Без звука"
@@ -274,7 +284,7 @@ async function playBreakSound(cfg, doorSound, preview = false) {
   }
 }
 
-async function toggleDamage(wall) {
+async function toggleDamage(wall, side = null) {
   if (!game.user.isGM || changingDamage.has(wall) || !isCurrentCanvasSceneDocument(wall)
       || !isDoorDocument(wall) || isWindowDocument(wall)) return;
   changingDamage.add(wall);
@@ -283,7 +293,8 @@ async function toggleDamage(wall) {
     const repair = isBroken(wall);
     await wall.update({
       ds: repair ? brokenFrom(wall) : stateOpen(),
-      [flagPath("brokenFrom")]: repair ? null : wall.ds
+      [flagPath("brokenFrom")]: repair ? null : wall.ds,
+      [flagPath("fallSide")]: repair ? null : side
     }, {sound: false, uadBreak: !repair});
   } catch (error) {
     ui.notifications.error("Не удалось изменить состояние двери.");
@@ -298,7 +309,10 @@ function damageButton(control, visible) {
   const repair = isBroken(wall);
   const show = game.user.isGM && !isWindowDocument(wall) && (visible || repair);
   if (!show) {
-    if (control.uadAction) control.uadAction.visible = false;
+    if (control.uadAction) {
+      control.uadAction.visible = false;
+      control.uadAction.arrows.visible = false;
+    }
     control.hitArea.width = 44;
     return;
   }
@@ -314,6 +328,16 @@ function damageButton(control, visible) {
     label.position.set(20, 20);
     label.resolution = 2;
     button.icon = label;
+    button.arrows = button.addChild(new PIXI.Container());
+    for (const side of [-1, 1]) {
+      const arrow = button.arrows.addChild(new PIXI.Text("\uf062", {
+        fontFamily: "Font Awesome 6 Pro", fontWeight: "900", fontSize: 18,
+        fill: 0xffffff, stroke: 0x151515, strokeThickness: 2, lineJoin: "round"
+      }));
+      arrow.resolution = 2;
+      arrow.anchor.set(0.5);
+      arrow.side = side;
+    }
   }
   const button = control.uadAction;
   button.visible = true;
@@ -321,19 +345,45 @@ function damageButton(control, visible) {
   button.icon.text = repair ? "\uf0ad" : "\uf6e3";
   button.icon.alpha = repair ? control.icon.alpha : 0.6;
   button.frame.visible = false;
+  button.arrows.visible = false;
+  if (!repair) {
+    const [x1, y1, x2, y2] = wall.c;
+    const angle = Math.atan2(y2 - y1, x2 - x1);
+    button.horizontal = Math.abs(y2 - y1) > Math.abs(x2 - x1);
+    for (const arrow of button.arrows.children) {
+      // Arrows point along the two normals, including for diagonal and reversed walls.
+      arrow.rotation = angle + (arrow.side === 1 ? Math.PI : 0);
+      arrow.order = arrow.side * (button.horizontal ? Math.sign(y1 - y2) : Math.sign(x2 - x1)) || arrow.side;
+      arrow.position.set(65 + (button.horizontal ? 11 * arrow.order : 0), 20 + (button.horizontal ? 0 : 11 * arrow.order));
+    }
+  }
   button.x = repair ? 0 : 46;
   control.hitArea.width = repair ? 44 : 90;
+}
+
+function fallChoice(button, point) {
+  if (!button.arrows.visible || point.x < 89) return null;
+  const order = (button.horizontal ? point.x - 111 : point.y - 20) < 0 ? -1 : 1;
+  return button.arrows.children.find(arrow => arrow.order === order)?.side ?? null;
 }
 
 function highlightDamage(control, event) {
   const button = control.uadAction;
   if (!button?.visible) return;
   const repair = isBroken(control.wall.document);
-  const over = !repair && event.getLocalPosition(control).x >= 44;
+  const point = event.getLocalPosition(control);
+  const over = !repair && point.x >= 44;
   const icon = button.icon;
   if (repair) {
     icon.alpha = control.icon.alpha;
     return;
+  }
+  button.arrows.visible = over;
+  control.hitArea.width = over ? 135 : 90;
+  const choice = fallChoice(button, point);
+  for (const arrow of button.arrows.children) {
+    arrow.tint = arrow.side === choice ? 0xff8c42 : 0xffffff;
+    arrow.alpha = choice === null || arrow.side === choice ? 1 : 0.6;
   }
   if (button.frame.visible === over) return;
   control.border.visible = !over;
@@ -347,9 +397,17 @@ function syncDamageControl(control) {
   if (!control?.icon || control.destroyed) return;
   const broken = isBroken(control.wall.document);
   control.icon.visible = !broken;
-  control.renderable = !broken || game.user.isGM;
-  control.eventMode = control.renderable ? "static" : "none";
+  syncControlLevel(control);
   damageButton(control, false);
+}
+
+function syncControlLevel(control, elevation) {
+  if (!control?.icon || control.destroyed) return;
+  const wall = control.wall.document;
+  const visible = (!isBroken(wall) || game.user.isGM) && doorVisibleForActiveLevel(wall, elevation);
+  if (!visible && control.uadAction?.visible) damageButton(control, false);
+  control.renderable = visible;
+  control.eventMode = visible ? "static" : "none";
 }
 
 function patchDamageControls(controls) {
@@ -367,7 +425,10 @@ function patchDamageControls(controls) {
         const onAction = this.uadAction?.visible && event.getLocalPosition(this).x >= 44;
         if (!isBroken(this.wall.document) && !onAction) return original.call(this, event);
         event.stopPropagation();
-        if (type === "pointerdown" && event.button === 0) return toggleDamage(this.wall.document);
+        if (type === "pointerdown" && event.button === 0) {
+          const side = onAction ? fallChoice(this.uadAction, event.getLocalPosition(this)) : null;
+          return toggleDamage(this.wall.document, side);
+        }
       });
     }
     return result;
@@ -572,7 +633,7 @@ function readDoorConfig(document) {
 }
 
 function cfgKey(cfg) {
-  return [cfg.texture, cfg.animation, cfg.direction, cfg.double, cfg.flip, cfg.hinge, cfg.refractLight, cfg.offsetX, cfg.offsetY, cfg.scaleX, cfg.scaleY].join("|");
+  return [cfg.texture, cfg.animation, cfg.direction, cfg.double, cfg.flip, cfg.hinge, cfg.refractLight, cfg.offsetX, cfg.offsetY, cfg.scaleX, cfg.scaleY, cfg.fallSide].join("|");
 }
 
 function finiteNumber(value) {
@@ -582,6 +643,7 @@ function finiteNumber(value) {
 
 function firstFiniteNumber(values, fallback = null) {
   for (const value of values) {
+    if (value == null || value === "") continue;
     const number = finiteNumber(value);
     if (number !== null) return number;
   }
@@ -634,7 +696,7 @@ function wallElevationRange(document) {
   const explicitTop = firstElevationBound(topCandidates, null);
   const bottom = explicitBottom ?? firstElevationBound([helperRange?.rangeBottom], -Infinity);
   const top = explicitTop ?? firstElevationBound([helperRange?.rangeTop], Infinity);
-  const hasExplicitBound = explicitBottom !== null || explicitTop !== null;
+  const hasExplicitBound = Number.isFinite(bottom) || Number.isFinite(top);
   const hasPositiveSpan = !(Number.isFinite(bottom) && Number.isFinite(top) && top <= bottom);
 
   return {
@@ -665,80 +727,39 @@ function doorSortIndex(document) {
 }
 
 function activeLevelsElevation() {
-  if (!game?.modules?.get?.("levels")?.active) return null;
+  if (!game.modules.get("levels")?.active || !canvas?.scene) return null;
+  const levels = CONFIG.Levels;
+  const controlled = canvas.tokens?.controlled ?? [];
+  const current = levels?.currentToken;
+  // Levels renders one perspective, not the union of every selected token.
+  const token = current && !current.destroyed && isCurrentCanvasSceneDocument(current.document)
+    && (!controlled.length || controlled.includes(current)) ? current
+    : controlled.find(t => t.document?.sight?.enabled) ?? controlled[0];
+  const eye = firstFiniteNumber([token?.losHeight, token?.document?.elevation, token?.elevation]);
+  if (eye !== null) return eye;
 
-  if (game?.user?.isGM && CONFIG?.Levels?.UI?.rangeEnabled) {
-    const range = CONFIG.Levels.UI.currentRange ?? CONFIG.Levels.UI.getRange?.();
-    const uiBottom = firstFiniteNumber([
-      range?.bottom,
-      CONFIG.Levels.UI.range?.[0]
-    ], null);
-    const uiTop = firstFiniteNumber([
-      range?.top,
-      CONFIG.Levels.UI.range?.[1]
-    ], null);
-    if (uiBottom !== null || uiTop !== null) {
-      return {
-        bottom: uiBottom ?? -Infinity,
-        top: uiTop ?? Infinity,
-        uiRange: true
-      };
+  if (game.user.isGM && levels?.UI?.rangeEnabled) {
+    const range = levels.UI.currentRange ?? levels.UI.getRange?.();
+    const bottom = firstFiniteNumber([range?.bottom, range?.[0], levels.UI.range?.[0]]);
+    if (bottom !== null) return bottom;
+  }
+
+  const height = firstFiniteNumber([globalThis.WallHeight?.currentTokenElevation]);
+  if (height !== null) return height;
+  if (!game.user.isGM) {
+    for (const source of canvas.effects?.visionSources?.values?.() ?? []) {
+      if (source.disabled || source.active === false) continue;
+      const z = firstFiniteNumber([source.object?.losHeight, source.object?.document?.elevation, source.elevation]);
+      if (z !== null) return z;
     }
   }
-
-  const tokens = [
-    CONFIG?.Levels?.currentToken,
-    ...(canvas?.tokens?.controlled ?? [])
-  ].filter(Boolean);
-  const tokenElevations = [];
-  for (const token of tokens) {
-    const elevation = firstFiniteNumber([
-      token?.losHeight,
-      token?.document?.elevation,
-      token?.elevation
-    ], null);
-    if (elevation !== null) tokenElevations.push(elevation);
-  }
-  if (tokenElevations.length) {
-    return { elevations: Array.from(new Set(tokenElevations)), uiRange: false };
-  }
-
-  const visionSources = Array.from(canvas?.effects?.visionSources?.values?.() ?? []);
-  const visionElevations = [];
-  for (const source of visionSources) {
-    const elevation = finiteNumber(source?.elevation);
-    if (elevation !== null) visionElevations.push(elevation);
-  }
-  if (visionElevations.length) {
-    return { elevations: Array.from(new Set(visionElevations)), uiRange: false };
-  }
-
-  return null;
+  return firstFiniteNumber([canvas.scene.flags?.levels?.backgroundElevation, canvas.primary?.background?.elevation], 0);
 }
 
-function doorVisibleForActiveLevel(document) {
-  const active = activeLevelsElevation();
-  if (!active) return true;
-
+function doorVisibleForActiveLevel(document, elevation = activeLevelsElevation()) {
+  if (elevation === null) return true;
   const range = wallElevationRange(document);
-  if (!range.hasRange) return true;
-
-  const bottom = Number.isFinite(range.bottom) ? range.bottom : -Infinity;
-  const top = Number.isFinite(range.top) ? range.top : Infinity;
-  if (active.uiRange) {
-    const activeBottom = Number.isFinite(active.bottom) ? active.bottom : -Infinity;
-    const activeTop = Number.isFinite(active.top) ? active.top : Infinity;
-    return rangesOverlap(bottom, top, activeBottom, activeTop);
-  }
-
-  const elevations = Array.isArray(active.elevations) ? active.elevations : [active.elevation];
-  return elevations.some((elevation) => elevationInRange(elevation, bottom, top));
-}
-
-function rangesOverlap(bottom, top, activeBottom, activeTop) {
-  if (activeTop <= activeBottom) return elevationInRange(activeBottom, bottom, top);
-  if (top <= bottom) return elevationInRange(bottom, activeBottom, activeTop);
-  return bottom < activeTop && top > activeBottom;
+  return !range.hasRange || elevationInRange(elevation, range.bottom, range.top);
 }
 
 function elevationInRange(elevation, bottom, top) {
@@ -889,8 +910,8 @@ class AnimatedDoorOverlay {
     this.root.position.set(x, y);
   }
 
-  updateLevelVisibility() {
-    this.root.visible = doorVisibleForActiveLevel(this.document);
+  updateLevelVisibility(elevation) {
+    this.root.visible = doorVisibleForActiveLevel(this.document, elevation);
   }
 
   rebuildPanels() {
@@ -900,7 +921,7 @@ class AnimatedDoorOverlay {
     const coords = getWallCoords(this.document);
     if (!coords || !this.texture) return;
 
-    const [x1, y1, x2, y2] = coords;
+    let [x1, y1, x2, y2] = coords;
     const dx = x2 - x1;
     const dy = y2 - y1;
     const length = Math.hypot(dx, dy);
@@ -909,11 +930,19 @@ class AnimatedDoorOverlay {
     const angle = Math.atan2(dy, dx);
     const midX = (x1 + x2) / 2;
     const midY = (y1 + y2) / 2;
+    // Scale both leaves about the shared seam; wall coordinates stay untouched.
+    const span = this.cfg.double ? this.cfg.scaleX / 100 : 1;
+    if (this.cfg.double) {
+      x1 = midX - dx * span / 2;
+      y1 = midY - dy * span / 2;
+      x2 = midX + dx * span / 2;
+      y2 = midY + dy * span / 2;
+    }
 
     if (this.cfg.broken) {
       const art = brokenArtwork(this.cfg.texture);
       const count = this.cfg.double ? 2 : 1;
-      const side = this.cfg.direction === "reverse" ? 1 : -1;
+      const side = this.cfg.fallSide ?? (this.cfg.direction === "reverse" ? 1 : -1);
       const {width, height} = textureSize(this.texture);
       // FA exports include transparent grid padding. Fit the visible leaf, not the canvas.
       const scale = length / count / (width * (art?.span ?? 1));
@@ -924,8 +953,8 @@ class AnimatedDoorOverlay {
         const mirror = this.cfg.flip !== Boolean(i) ? -1 : 1;
         sprite.scale.set(mirror * scale * this.cfg.scaleX / 100, -side * scale * this.cfg.scaleY / 100);
         const along = (i + 0.5) / count;
-        sprite.position.set(x1 + dx * along - side * dy * depth / length,
-          y1 + dy * along + side * dx * depth / length);
+        sprite.position.set(x1 + dx * span * along - side * dy * depth / length,
+          y1 + dy * span * along + side * dx * depth / length);
         sprite.rotation = angle;
         this.root.addChild(sprite);
       }
@@ -1043,8 +1072,8 @@ class AnimatedDoorOverlay {
             break;
           }
           case "slide": {
-            const distance = panel.width * strength;
-            const slideSign = (this.cfg.double ? panel.slideSign : panel.slideSign) * sign;
+            const distance = panel.width * strength * (this.cfg.double ? this.cfg.scaleX / 100 : 1);
+            const slideSign = panel.slideSign * sign;
             x += tangentX * distance * slideSign;
             y += tangentY * distance * slideSign;
             break;
@@ -1720,12 +1749,8 @@ class AnimatedDoorManager {
 
     const cfg = readDoorConfig(document);
     const existing = this.doors.get(document.id);
-    cfg.broken = isBroken(document) && !isWindowDocument(document);
-    const fallback = cfg.broken ? automaticDamage(cfg.texture) : null;
-    if (cfg.broken) {
-      if (!cfg.brokenTexture && needsTwoRemnants(cfg.texture, fallback)) cfg.double = true;
-      cfg.texture = cfg.brokenTexture || fallback;
-    }
+    syncControlLevel(document.object?.doorControl);
+    const fallback = resolveDamage(document, cfg);
     if (cfg.broken || existing?.cfg.broken) animate = false;
     if (!this.shouldDraw(document, cfg, { existing, animate })) {
       this.removeWall(document.id);
@@ -1781,7 +1806,10 @@ class AnimatedDoorManager {
   }
 
   refreshLevelVisibility() {
-    for (const overlay of this.doors.values()) overlay.updateLevelVisibility();
+    const elevation = this.elevation = activeLevelsElevation();
+    for (const overlay of this.doors.values()) overlay.updateLevelVisibility(elevation);
+    for (const overlay of previews) overlay.updateLevelVisibility(elevation);
+    for (const control of canvas.controls?.doors?.children ?? []) syncControlLevel(control, elevation);
   }
 }
 
@@ -1887,6 +1915,14 @@ function sheetSize() {
   return {width, height};
 }
 
+const batchEdits = new WeakMap();
+
+function mergeDoorEdits(document, values, changed) {
+  const cfg = readDoorConfig(document);
+  for (const key of changed) cfg[key] = values[key];
+  return cfg;
+}
+
 function patchWallConfig() {
   const WallConfigClass = typeof WallConfig !== "undefined" ? WallConfig : globalThis.WallConfig;
   if (!WallConfigClass?.prototype || WallConfigClass.prototype._v11adPatched) return;
@@ -1928,12 +1964,27 @@ function patchWallConfig() {
       ? getV11ADFormData(form, document)
       : { ...readDoorConfig(document), enabled: false };
 
+    // Foundry v11 normally copies the entire first wall to all edit targets.
+    // For texture-only edits keep each wall's position, height, type and state.
+    const batch = batchEdits.get(this);
+    if (batch?.changed.size && submittingDoor && !batch.nativeEdit()) {
+      const updates = [];
+      for (const target of batch.targets) {
+        if (!isDoorDocument(target) || !isCurrentCanvasSceneDocument(target) || !canvas.scene.walls.has(target.id)) continue;
+        const update = {_id: target.id};
+        writeV11ADFormData(update, mergeDoorEdits(target, cfg, batch.changed));
+        updates.push(update);
+      }
+      if (!updates.length) return;
+      return canvas.scene.updateEmbeddedDocuments("Wall", updates, {sound: false});
+    }
+
     writeV11ADFormData(formData, cfg);
     writeWindowFormData(formData, form, document);
 
     const result = await originalUpdateObject.call(this, event, formData);
 
-    if (wallId) {
+    if (wallId && !batch) {
       try {
         await saveDoorConfigToDocument(getLatestWallDocument(document, wallId), cfg);
       } catch (error) {
@@ -2035,6 +2086,27 @@ function getCurrentDoorFieldValue($fields, document) {
 }
 
 const editors = new Map();
+const previews = new Set();
+const hidingWalls = new Set();
+const hiddenGraphics = new Set();
+
+function hideWallLines(app, hide) {
+  // v11 controls layer activation via visible. Only suppress drawing on this client.
+  if (hide) {
+    hidingWalls.add(app);
+    const walls = canvas?.walls;
+    for (const graphic of [walls?.objects, walls?.preview, walls?.chain]) {
+      if (!graphic?.renderable || graphic.destroyed) continue;
+      hiddenGraphics.add(graphic);
+      graphic.renderable = false;
+    }
+  } else if (hidingWalls.delete(app) && !hidingWalls.size) {
+    for (const graphic of hiddenGraphics) {
+      if (!graphic.destroyed) graphic.renderable = true;
+    }
+    hiddenGraphics.clear();
+  }
+}
 
 function attachEditor(app, wall, block, doors, html) {
   const input = block.find('[data-v11ad-key="texture"]');
@@ -2068,75 +2140,109 @@ function attachEditor(app, wall, block, doors, html) {
   }
   showDamage();
   const play = block.find(".uad-play");
-  let picker, overlay, hidden, frame, timeout, pending, disposed = false;
-  let open = Number(html.find('[name="ds"]').val() ?? wall.ds) === stateOpen();
+  const hideLines = block.find(".uad-hide-walls");
+  hideLines.on("change", () => {
+    hideWallLines(app, hideLines.prop("checked") && game.user.isGM && isCurrentCanvasSceneDocument(wall));
+  });
+  let picker, frame, timeout, disposed = false;
+  const multi = app.editTargets?.length > 1;
+  const targets = multi ? app.editTargets.map(id => canvas.scene.walls.get(id)).filter(Boolean) : [wall];
+  const changed = new Set();
+  const slots = targets.map(document => ({document, open: isOpenDocument(document)}));
+  const textures = new Map();
   let restart = false;
+  let generation = 0;
+  let nativeEdit = false;
+  if (multi) {
+    html.on("input.uadMulti change.uadMulti", ":input", event => {
+      if (!block[0].contains(event.target)) nativeEdit = true;
+    });
+    batchEdits.set(app, {changed, targets, nativeEdit: () => nativeEdit});
+  }
+
+  function release(slot) {
+    if (slot.hidden && !slot.hidden.destroyed) slot.hidden.renderable = true;
+    slot.hidden = null;
+    if (slot.overlay) {
+      previews.delete(slot.overlay);
+      slot.overlay.destroy();
+      slot.overlay = null;
+    }
+  }
 
   function reset() {
     clearTimeout(timeout);
     cancelAnimationFrame(frame);
-    frame = pending = null;
-    if (hidden && !hidden.destroyed) hidden.renderable = true;
-    hidden = null;
-    overlay?.destroy();
-    overlay = null;
+    frame = null;
+    generation++;
+    for (const slot of slots) release(slot);
   }
 
-  function draw(cfg, texture) {
-    if (!overlay || overlay.cfg.texture !== cfg.texture) {
+  function draw(slot, cfg, texture, animate) {
+    const {document, open} = slot;
+    const overlay = slot.overlay;
+    if (!overlay || overlay.cfg.texture !== cfg.texture || overlay.cfg.broken !== cfg.broken) {
       const parent = manager.ensureContainer();
       if (!parent) return;
-      overlay?.destroy();
-      overlay = new AnimatedDoorOverlay(wall, cfg, texture, { initialOpen: open, preview: true });
-      parent.addChild(overlay.root);
+      release(slot);
+      slot.overlay = new AnimatedDoorOverlay(document, cfg, texture, {initialOpen: animate ? !open : open, preview: true});
+      previews.add(slot.overlay);
+      parent.addChild(slot.overlay.root);
       if (parent === canvas.primary) refreshPrimarySort();
-      const original = manager.doors.get(wall.id)?.root;
+      const original = manager.doors.get(document.id)?.root;
       if (original?.renderable) {
-        hidden = original;
-        hidden.renderable = false;
+        slot.hidden = original;
+        original.renderable = false;
       }
     } else {
       const previous = overlay.cfg;
       overlay.cfg = cfg;
       overlay.updateTextureOffset();
-      if (previous.double !== cfg.double || previous.flip !== cfg.flip || previous.hinge !== cfg.hinge || previous.animation !== cfg.animation) {
-        overlay.rebuildPanels();
-        overlay.applyState(open, false);
-      } else {
-        for (const { sprite, naturalX, naturalY } of overlay.panels) {
-          sprite.scale.set(naturalX * cfg.scaleX / 100, naturalY * cfg.scaleY / 100);
-        }
-        if (previous.direction !== cfg.direction || previous.strength !== cfg.strength)
-          overlay.applyState(open, false);
+      const rebuild = previous.double !== cfg.double || previous.flip !== cfg.flip ||
+        previous.hinge !== cfg.hinge || previous.animation !== cfg.animation ||
+        (cfg.double && previous.scaleX !== cfg.scaleX) ||
+        (cfg.broken && (previous.scaleX !== cfg.scaleX || previous.scaleY !== cfg.scaleY || previous.direction !== cfg.direction));
+      if (rebuild) overlay.rebuildPanels();
+      else for (const {sprite, naturalX, naturalY} of overlay.panels) {
+        sprite.scale.set(naturalX * cfg.scaleX / 100, naturalY * cfg.scaleY / 100);
       }
+      if (rebuild || previous.direction !== cfg.direction || previous.strength !== cfg.strength ||
+          (!animate && overlay.open !== open)) overlay.applyState(open, false);
     }
-    if (restart) {
-      restart = false;
-      open = !open;
-      overlay.applyState(open, true);
-    }
-    play.attr("title", open ? "Показать закрытие" : "Показать открытие");
+    if (animate) slot.overlay.applyState(open, true);
   }
 
   async function render() {
     frame = null;
-    if (disposed || !block[0].isConnected || !canvas?.ready || !isCurrentCanvasSceneDocument(wall)) return reset();
-    let cfg = getV11ADFormData(block[0], wall);
-    if (!cfg.enabled || !cfg.texture || !isDoorFormValue(doors.val())) return reset();
-    if (pending?.path === cfg.texture) return;
-    pending = null;
-    let texture = overlay?.cfg.texture === cfg.texture ? overlay.texture : null;
-    if (!texture) {
-      const request = pending = {path: cfg.texture};
-      texture = await loadDoorTexture(cfg.texture);
-      if (request !== pending || disposed) return;
-      pending = null;
-      cfg = getV11ADFormData(block[0], wall);
-      if (!texture || !canvas?.ready || !isCurrentCanvasSceneDocument(wall) ||
-          !block[0].isConnected || !cfg.enabled || !isDoorFormValue(doors.val()) ||
-          cfg.texture !== request.path) return reset();
-    }
-    draw(cfg, texture);
+    if (disposed || !block[0].isConnected || !canvas?.ready || !isCurrentCanvasSceneDocument(wall) ||
+        !isDoorFormValue(doors.val())) return reset();
+    const values = getV11ADFormData(block[0], wall);
+    const request = ++generation;
+    const animate = restart;
+    restart = false;
+    await Promise.all(slots.map(async slot => {
+      const {document} = slot;
+      if (!isCurrentCanvasSceneDocument(document) || (multi && !isDoorDocument(document) && !nativeEdit)) return release(slot);
+      const cfg = multi ? mergeDoorEdits(document, values, changed) : values;
+      resolveDamage(document, cfg);
+      if (!cfg.texture || (!cfg.enabled && !cfg.broken)) return release(slot);
+      if (animate) slot.open = !slot.open;
+      let texture = slot.overlay?.cfg.texture === cfg.texture ? slot.overlay.texture : null;
+      const original = manager.doors.get(document.id);
+      if (!texture && original?.cfg.texture === cfg.texture) texture = original.texture;
+      if (!texture) {
+        if (!textures.has(cfg.texture)) textures.set(cfg.texture, loadDoorTexture(cfg.texture));
+        texture = await textures.get(cfg.texture);
+        if (request !== generation || disposed || !canvas?.ready || !block[0].isConnected ||
+            !isCurrentCanvasSceneDocument(document)) return;
+        if (!texture) {
+          textures.delete(cfg.texture);
+          return release(slot);
+        }
+      }
+      draw(slot, cfg, texture, animate);
+    }));
+    if (request === generation) play.attr("title", slots[0]?.open ? "Показать закрытие" : "Показать открытие");
   }
 
   function schedule() {
@@ -2151,8 +2257,11 @@ function attachEditor(app, wall, block, doors, html) {
   block.on("input change", "[data-range], [data-v11ad-key]", event => {
     const field = event.currentTarget;
     const key = field.dataset.range || field.dataset.v11adKey;
+    changed.add(key);
+    if (key === "animation") changed.add("enabled");
     if (key === "strength") customStrength = true;
     if (key === "animation" && !customStrength) {
+      changed.add("strength");
       block.find('[data-range="strength"], [data-v11ad-key="strength"]').val(defaultStrength(field.value));
     }
     if (field.dataset.range) getFieldByKey(block[0], key).value = field.value;
@@ -2168,8 +2277,8 @@ function attachEditor(app, wall, block, doors, html) {
         return;
       }
     }
-    if (key === "duration" && event.type === "input" && !lightBender.active.has(overlay)) restart = true;
-    if (key === "strength" && !open) open = true;
+    if (key === "duration" && event.type === "input" && !slots.some(slot => lightBender.active.has(slot.overlay))) restart = true;
+    if (key === "strength") for (const slot of slots) slot.open = true;
     schedule();
   });
   block.find(".uad-auto").on("click", () => damage.val("").trigger("change"));
@@ -2186,13 +2295,17 @@ function attachEditor(app, wall, block, doors, html) {
     schedule();
   });
   html.find('[name="ds"]').on("change.uad", event => {
-    open = Number(event.currentTarget.value) === stateOpen();
+    for (const slot of slots) slot.open = Number(event.currentTarget.value) === stateOpen();
     reset();
     schedule();
   });
   doors.on("change.uad", () => {
     showBreakSound();
-    if (!isDoorFormValue(doors.val())) reset();
+    if (!isDoorFormValue(doors.val())) {
+      hideLines.prop("checked", false);
+      hideWallLines(app, false);
+      reset();
+    }
   });
   // Tagger inserts its live fieldset before the submit button, sometimes
   // after this render hook. Move the same node so its hidden field and listeners survive.
@@ -2208,7 +2321,10 @@ function attachEditor(app, wall, block, doors, html) {
     observer.observe(footer, { childList: true });
   }
   editors.set(app, () => {
+    hideWallLines(app, false);
     doorSound.off("change.uadBreak", showBreakSound);
+    html.off(".uadMulti");
+    batchEdits.delete(app);
     observer.disconnect();
     disposed = true;
     reset();
@@ -2227,6 +2343,7 @@ function slider(cfg, key, min, max, step, unit, rangeMin = min, rangeMax = max, 
 }
 
 function renderWallConfig(app, html) {
+  const keepHidden = hidingWalls.has(app);
   editors.get(app)?.();
   patchWallConfig();
   const document = getWallDocument(app.object);
@@ -2298,6 +2415,10 @@ function renderWallConfig(app, html) {
         <label>Предпросмотр</label>
         <button type="button" class="uad-play" title="Проверить анимацию"><i class="fas fa-play"></i> Открыть / закрыть</button>
       </div>
+      ${game.user.isGM ? `<div class="form-group">
+        <label for="uad-hide-walls-${app.appId}">Скрыть стены</label>
+        <input type="checkbox" class="uad-hide-walls" id="uad-hide-walls-${app.appId}">
+      </div>` : ""}
       ${slider(cfg, "offsetX", -10000, 10000, 1, "пкс", -grid, grid)}
       ${slider(cfg, "offsetY", -10000, 10000, 1, "пкс", -grid, grid)}
       ${slider(cfg, "scaleX", 10, 300, 1, "%")}
@@ -2381,6 +2502,10 @@ function renderWallConfig(app, html) {
     form.children().not("footer, button[type=submit]").wrapAll('<div class="uad-scroll"></div>');
   }
   attachEditor(app, document, block, doorFields, $html);
+  if (keepHidden && game.user.isGM && isCurrentCanvasSceneDocument(document) && isDoorFormValue(doorFields.val())) {
+    block.find(".uad-hide-walls").prop("checked", true);
+    hideWallLines(app, true);
+  }
 }
 
 Hooks.once("init", () => {
@@ -2490,6 +2615,9 @@ Hooks.on("deleteWall", (document) => {
 
 Hooks.on("levelsUiChangeLevel", () => manager.refreshLevelVisibility());
 Hooks.on("levelsPerspectiveChanged", () => manager.refreshLevelVisibility());
+Hooks.on("sightRefresh", () => {
+  if (game.modules.get("levels")?.active && manager.elevation !== activeLevelsElevation()) manager.refreshLevelVisibility();
+});
 Hooks.on("renderLevelsUI", () => manager.refreshLevelVisibility());
 Hooks.on("closeLevelsUI", () => manager.refreshLevelVisibility());
 Hooks.on("controlToken", () => manager.refreshLevelVisibility());

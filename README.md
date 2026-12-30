@@ -22,6 +22,22 @@ For a manual installation or migration from the old module:
 Existing door flags from `v11-animated-doors` are still read, so configured
 doors keep their textures and animation settings after the package rename.
 
+## 0.9.4
+
+- GM: check "Скрыть стены" under the door preview to hide wall guides locally.
+  Uncheck or close the sheet to restore them. No wall data is changed.
+
+## 0.9.3
+
+- With Levels enabled, artwork, rubble, previews and controls follow one
+  current perspective. The selected token takes precedence over the GM floor.
+- The wall sheet previews all edit targets. Editing just door artwork or
+  animation settings preserves the other properties of each selected door.
+- Double doors scale from their shared center without moving the wall.
+- GM: hover the hammer and click an arrow to knock the door toward that
+  side of the wall. The hammer itself still uses the normal opening side.
+  Repair clears the selected fall direction.
+
 ## 0.9.2
 
 - FA Metal Gray/Rusty E3 has its handle on the opposite edge. Automatic
