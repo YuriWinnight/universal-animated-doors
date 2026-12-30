@@ -1,4 +1,4 @@
-import { DoorCollection, textureBase, groupSounds, boundResize } from "./collection.js";
+import { DoorCollection, textureBase, groupSounds, boundResize, automaticDamage, brokenArtwork, needsTwoRemnants, breakMaterial } from "./collection.js";
 
 const MODULE_ID = "universal-animated-doors";
 const LEGACY_MODULE_IDS = Object.freeze(["v11-animated-doors"]);
@@ -14,10 +14,15 @@ const WINDOW_SOUND = "uadWindowWood";
 const DEFAULTS = Object.freeze({
   enabled: true,
   texture: "",
+  brokenTexture: "",
+  breakSound: "auto",
+  breakFile: "",
+  breakVolume: 75,
   animation: "swing",
   direction: "default",
   double: false,
   flip: false,
+  hinge: "auto",
   duration: 500,
   strength: 1.2,
   refractLight: true,
@@ -29,7 +34,7 @@ const DEFAULTS = Object.freeze({
 
 const DOOR_ANIMATIONS = ["none", "ascend", "descend", "slide", "swing", "swivel"];
 const DIRECTIONS = ["default", "reverse"];
-const CONFIG_FLAG_KEYS = ["enabled", "texture", "animation", "direction", "double", "flip", "duration", "strength", "refractLight", "offsetX", "offsetY", "scaleX", "scaleY"];
+const CONFIG_FLAG_KEYS = Object.keys(DEFAULTS);
 
 const stateOpen = () => CONST?.WALL_DOOR_STATES?.OPEN ?? 1;
 const doorDoor = () => CONST?.WALL_DOOR_TYPES?.DOOR ?? 1;
@@ -41,6 +46,7 @@ const RU = Object.freeze({
   animation: "Тип анимации",
   texture: "Текстура двери",
   flip: "Отразить текстуру",
+  breakVolume: "Громкость поломки",
   double: "Две створки",
   duration: "Длительность",
   direction: "Направление открытия",
@@ -246,12 +252,135 @@ function isWindowDocument(document) {
   return Number(document?.door) === doorDoor() && document?.flags?.[MODULE_ID]?.isWindow === true;
 }
 
+const changingDamage = new WeakSet();
+const brokenFrom = wall => wall.flags?.[MODULE_ID]?.brokenFrom;
+const isBroken = wall => Number.isInteger(brokenFrom(wall));
+const BREAK_SOUNDS = {
+  auto: "Автоподбор", wood: "Дерево", stone: "Камень", steel: "Сталь",
+  glass: "Стекло", organic: "Органика", custom: "Свой файл", none: "Без звука"
+};
+
+async function playBreakSound(cfg, doorSound, preview = false) {
+  const key = cfg.breakSound === "auto" ? breakMaterial(cfg, doorSound) : cfg.breakSound;
+  if (key === "none" || !Object.hasOwn(BREAK_SOUNDS, key)) return;
+  const src = key === "custom" ? cfg.breakFile : `modules/${MODULE_ID}/sounds/break-${key}.ogg`;
+  if (!src || cfg.breakVolume === 0) return;
+  try {
+    // Each client receives updateWall once. Never rebroadcast the audio.
+    await AudioHelper.play({src, volume: cfg.breakVolume / 100}, false);
+  } catch (error) {
+    if (preview || game.user.isGM) ui.notifications.warn("Не удалось воспроизвести звук поломки.");
+    debug("Break sound unavailable", error);
+  }
+}
+
+async function toggleDamage(wall) {
+  if (!game.user.isGM || changingDamage.has(wall) || !isCurrentCanvasSceneDocument(wall)
+      || !isDoorDocument(wall) || isWindowDocument(wall)) return;
+  changingDamage.add(wall);
+  try {
+    // Keep the wall and every restriction intact. An OPEN door is passable in v11 and Levels.
+    const repair = isBroken(wall);
+    await wall.update({
+      ds: repair ? brokenFrom(wall) : stateOpen(),
+      [flagPath("brokenFrom")]: repair ? null : wall.ds
+    }, {sound: false, uadBreak: !repair});
+  } catch (error) {
+    ui.notifications.error("Не удалось изменить состояние двери.");
+    console.error(MODULE_ID, error);
+  } finally {
+    changingDamage.delete(wall);
+  }
+}
+
+function damageButton(control, visible) {
+  const wall = control.wall.document;
+  const repair = isBroken(wall);
+  const show = game.user.isGM && !isWindowDocument(wall) && (visible || repair);
+  if (!show) {
+    if (control.uadAction) control.uadAction.visible = false;
+    control.hitArea.width = 44;
+    return;
+  }
+  if (!control.uadAction) {
+    const button = control.uadAction = control.addChild(new PIXI.Container());
+    button.frame = button.addChild(new PIXI.Graphics());
+    button.frame.lineStyle(1, 0xff5500, 0.8).beginFill(0x000000, 0.25).drawRoundedRect(-2, -2, 44, 44, 5).endFill();
+    const label = button.addChild(new PIXI.Text("", {
+      fontFamily: "Font Awesome 6 Pro", fontWeight: "900", fontSize: 32, fill: 0xffffff,
+      stroke: 0x151515, strokeThickness: 2, lineJoin: "round"
+    }));
+    label.anchor.set(0.5);
+    label.position.set(20, 20);
+    label.resolution = 2;
+    button.icon = label;
+  }
+  const button = control.uadAction;
+  button.visible = true;
+  button.name = repair ? "Починить дверь" : "Сломать дверь";
+  button.icon.text = repair ? "\uf0ad" : "\uf6e3";
+  button.icon.alpha = repair ? control.icon.alpha : 0.6;
+  button.frame.visible = false;
+  button.x = repair ? 0 : 46;
+  control.hitArea.width = repair ? 44 : 90;
+}
+
+function highlightDamage(control, event) {
+  const button = control.uadAction;
+  if (!button?.visible) return;
+  const repair = isBroken(control.wall.document);
+  const over = !repair && event.getLocalPosition(control).x >= 44;
+  const icon = button.icon;
+  if (repair) {
+    icon.alpha = control.icon.alpha;
+    return;
+  }
+  if (button.frame.visible === over) return;
+  control.border.visible = !over;
+  control.icon.alpha = over ? 0.6 : 1;
+  control.bg.alpha = over ? 0 : 0.25;
+  icon.alpha = over ? 1 : 0.6;
+  button.frame.visible = over;
+}
+
+function syncDamageControl(control) {
+  if (!control?.icon || control.destroyed) return;
+  const broken = isBroken(control.wall.document);
+  control.icon.visible = !broken;
+  control.renderable = !broken || game.user.isGM;
+  control.eventMode = control.renderable ? "static" : "none";
+  damageButton(control, false);
+}
+
+function patchDamageControls(controls) {
+  const draw = controls.draw;
+  controls.draw = function (...args) {
+    const result = draw.apply(this, args);
+    syncDamageControl(this);
+    // v11 binds the door's own listeners on every draw. Capture the second
+    // hit target before a normal click can open/lock the door.
+    this.on("pointerover", () => damageButton(this, true));
+    this.on("pointermove", event => highlightDamage(this, event));
+    this.on("pointerout", () => damageButton(this, false));
+    for (const [type, original] of [["pointerdown", this._onMouseDown], ["rightdown", this._onRightDown]]) {
+      this.off(type, original).on(type, event => {
+        const onAction = this.uadAction?.visible && event.getLocalPosition(this).x >= 44;
+        if (!isBroken(this.wall.document) && !onAction) return original.call(this, event);
+        event.stopPropagation();
+        if (type === "pointerdown" && event.button === 0) return toggleDamage(this.wall.document);
+      });
+    }
+    return result;
+  };
+}
+
 function patchWindowControls() {
   CONFIG.controlIcons.uadWindowClosed = `modules/${MODULE_ID}/icons/window-closed.svg`;
   CONFIG.controlIcons.uadWindowOpen = `modules/${MODULE_ID}/icons/window-open.svg`;
   CONFIG.controlIcons.uadWindowLocked = `modules/${MODULE_ID}/icons/window-locked.svg`;
   const controls = DoorControl.prototype;
   if (!controls._uadWindowsPatched) {
+    patchDamageControls(controls);
     const getIcon = controls._getTexture;
     controls._getTexture = function (...args) {
       if (!isWindowDocument(this.wall.document)) return getIcon.apply(this, args);
@@ -285,6 +414,15 @@ function patchWindowControls() {
 function normalizeWindowUpdate(document, changes) {
   const windowType = Number(changes.door ?? document.door) === doorDoor();
   if (changes.door !== undefined && !windowType) changes[`flags.${MODULE_ID}.isWindow`] = false;
+  const flags = changes.flags?.[MODULE_ID] ?? {};
+  const changing = Object.hasOwn(flags, "brokenFrom") || Object.hasOwn(changes, flagPath("brokenFrom"));
+  if (changing && !game.user.isGM) return false;
+  if (!isBroken(document) || changing) return;
+  const windowSelected = flags.isWindow ?? changes[flagPath("isWindow")];
+  if (Number(changes.door) === doorNone() || windowSelected) {
+    changes[flagPath("brokenFrom")] = null;
+    changes.ds = windowSelected ? brokenFrom(document) : CONST.WALL_DOOR_STATES.CLOSED;
+  } else if (changes.ds !== undefined) changes.ds = stateOpen();
 }
 
 function sceneDoors(scene = canvas?.scene) {
@@ -409,10 +547,15 @@ function readDoorConfig(document) {
   const cfg = {
     enabled: asBoolean(flags.enabled ?? DEFAULTS.enabled),
     texture: String(flags.texture ?? defaultTexture ?? DEFAULTS.texture).trim(),
+    brokenTexture: String(flags.brokenTexture ?? "").trim(),
+    breakSound: Object.hasOwn(BREAK_SOUNDS, flags.breakSound) ? flags.breakSound : "auto",
+    breakFile: String(flags.breakFile ?? "").trim(),
+    breakVolume: clampNumber(flags.breakVolume, 0, 100, DEFAULTS.breakVolume),
     animation: String(flags.animation ?? DEFAULTS.animation),
     direction: String(flags.direction ?? DEFAULTS.direction),
     double: asBoolean(flags.double ?? DEFAULTS.double),
     flip: asBoolean(flags.flip ?? DEFAULTS.flip),
+    hinge: ["start", "end"].includes(flags.hinge) ? flags.hinge : DEFAULTS.hinge,
     duration: clampNumber(flags.duration, 0, 10000, DEFAULTS.duration),
     strength: clampNumber(flags.strength, 0, 3, defaultStrength(flags.animation)),
     refractLight: asBoolean(flags.refractLight ?? DEFAULTS.refractLight),
@@ -429,7 +572,7 @@ function readDoorConfig(document) {
 }
 
 function cfgKey(cfg) {
-  return [cfg.texture, cfg.animation, cfg.direction, cfg.double, cfg.flip, cfg.refractLight, cfg.offsetX, cfg.offsetY, cfg.scaleX, cfg.scaleY].join("|");
+  return [cfg.texture, cfg.animation, cfg.direction, cfg.double, cfg.flip, cfg.hinge, cfg.refractLight, cfg.offsetX, cfg.offsetY, cfg.scaleX, cfg.scaleY].join("|");
 }
 
 function finiteNumber(value) {
@@ -766,30 +909,49 @@ class AnimatedDoorOverlay {
     const angle = Math.atan2(dy, dx);
     const midX = (x1 + x2) / 2;
     const midY = (y1 + y2) / 2;
-    const createSwingPanel = ({ startX, startY, endX, endY, width, texture, name, mirrorX, slideSign = 1 }) => {
-      const hingeAtEnd = Boolean(mirrorX);
+
+    if (this.cfg.broken) {
+      const art = brokenArtwork(this.cfg.texture);
+      const count = this.cfg.double ? 2 : 1;
+      const side = this.cfg.direction === "reverse" ? 1 : -1;
+      const {width, height} = textureSize(this.texture);
+      // FA exports include transparent grid padding. Fit the visible leaf, not the canvas.
+      const scale = length / count / (width * (art?.span ?? 1));
+      const depth = Math.min(height * scale * 0.32, length / count * 0.68);
+      for (let i = 0; i < count; i++) {
+        const sprite = new PIXI.Sprite(this.texture);
+        sprite.anchor.set(...(art?.center ?? [0.5, 0.5]));
+        const mirror = this.cfg.flip !== Boolean(i) ? -1 : 1;
+        sprite.scale.set(mirror * scale * this.cfg.scaleX / 100, -side * scale * this.cfg.scaleY / 100);
+        const along = (i + 0.5) / count;
+        sprite.position.set(x1 + dx * along - side * dy * depth / length,
+          y1 + dy * along + side * dx * depth / length);
+        sprite.rotation = angle;
+        this.root.addChild(sprite);
+      }
+      return;
+    }
+    // FA Metal E3 has its handle on the left, unlike E1/E2. Match the
+    // bundled PNG and the original Dungeondraft export, not arbitrary doors.
+    const reversedArt = /(?:^|\/)(?:door-metal-(?:gray|rusty)-e3\.png|Door_Metal_(?:Gray|Rusty)_E3_1x1\.webp)(?:[?#].*)?$/i.test(this.cfg.texture);
+    const swing = (startX, startY, endX, endY, width, name, mirrorX) => {
+      const end = !this.cfg.double && this.cfg.hinge !== "auto"
+        ? this.cfg.hinge === "end" : mirrorX !== reversedArt;
       this.createPanel({
-        x: hingeAtEnd ? endX : startX,
-        y: hingeAtEnd ? endY : startY,
-        angle,
-        width,
-        anchorX: hingeAtEnd ? 1 : 0,
-        texture,
-        name,
-        swingSign: hingeAtEnd ? -1 : 1,
-        slideSign,
-        mirrorX
+        x: end ? endX : startX, y: end ? endY : startY, angle, width,
+        anchorX: end ? 1 : 0, swingSign: end ? -1 : 1,
+        texture: this.texture, name, mirrorX
       });
     };
-
     if (this.cfg.double) {
       const half = length / 2;
       const leftTexture = this.texture;
       const rightTexture = this.texture;
 
       if (this.cfg.animation === "swing") {
-        createSwingPanel({ startX: x1, startY: y1, endX: midX, endY: midY, width: half, texture: leftTexture, name: "left", mirrorX: this.cfg.flip, slideSign: -1 });
-        createSwingPanel({ startX: midX, startY: midY, endX: x2, endY: y2, width: half, texture: rightTexture, name: "right", mirrorX: !this.cfg.flip, slideSign: 1 });
+        const leftMirror = this.cfg.flip !== reversedArt;
+        swing(x1, y1, midX, midY, half, "left", leftMirror);
+        swing(midX, midY, x2, y2, half, "right", !leftMirror);
         return;
       }
 
@@ -809,7 +971,7 @@ class AnimatedDoorOverlay {
     }
 
     if (this.cfg.animation === "swing") {
-      createSwingPanel({ startX: x1, startY: y1, endX: x2, endY: y2, width: length, texture: this.texture, name: "single", mirrorX: this.cfg.flip });
+      swing(x1, y1, x2, y2, length, "single", this.cfg.flip);
       return;
     }
 
@@ -950,7 +1112,7 @@ class AnimatedDoorOverlay {
   }
 
   applyState(open, animate = true) {
-    if (this._destroyed) return;
+    if (this._destroyed || this.cfg.broken) return;
     const closing = this.open === true && !open;
     this.open = open;
     lightBender.stop(this);
@@ -1535,8 +1697,8 @@ class AnimatedDoorManager {
   }
 
   shouldDraw(document, cfg = readDoorConfig(document), { existing = null, animate = false } = {}) {
-    if (!canvas?.ready || !document || !isDoorDocument(document) || !cfg.enabled || cfg.animation === "none" || !cfg.texture || !getWallCoords(document)) return false;
-    return true;
+    if (!canvas?.ready || !document || !isDoorDocument(document) || !getWallCoords(document)) return false;
+    return cfg.broken || (cfg.enabled && cfg.animation !== "none" && Boolean(cfg.texture));
   }
 
   clearSecretHideTimer(id) {
@@ -1558,24 +1720,37 @@ class AnimatedDoorManager {
 
     const cfg = readDoorConfig(document);
     const existing = this.doors.get(document.id);
+    cfg.broken = isBroken(document) && !isWindowDocument(document);
+    const fallback = cfg.broken ? automaticDamage(cfg.texture) : null;
+    if (cfg.broken) {
+      if (!cfg.brokenTexture && needsTwoRemnants(cfg.texture, fallback)) cfg.double = true;
+      cfg.texture = cfg.brokenTexture || fallback;
+    }
+    if (cfg.broken || existing?.cfg.broken) animate = false;
     if (!this.shouldDraw(document, cfg, { existing, animate })) {
       this.removeWall(document.id);
       return;
     }
 
-    if (existing && existing.cfg.texture === cfg.texture) {
+    if (existing && existing.cfg.broken === cfg.broken && existing.cfg.texture === cfg.texture) {
+      this.loading.delete(document.id);
       existing.updateDocument(document, cfg);
       existing.applyState(isOpenDocument(document), animate);
       this.scheduleSecretHide(document, cfg, animate);
       if (existing.root.parent !== canvas.primary) this.scheduleLayerOrderCheck();
       return;
     }
+    if (existing && existing.cfg.broken !== cfg.broken) this.removeWall(document.id);
     const container = this.ensureContainer();
     if (!container) return;
 
     const loadId = foundry.utils.randomID();
     this.loading.set(document.id, loadId);
-    const texture = await loadDoorTexture(cfg.texture);
+    let texture = await loadDoorTexture(cfg.texture);
+    if (!texture && fallback && cfg.texture !== fallback && this.loading.get(document.id) === loadId) {
+      cfg.texture = fallback;
+      texture = await loadDoorTexture(fallback);
+    }
     if (this.loading.get(document.id) !== loadId) return;
     this.loading.delete(document.id);
     if (!isCurrentCanvasSceneDocument(document)) return;
@@ -1637,10 +1812,15 @@ function getV11ADFormData(form, document = null) {
   const cfg = {
     enabled: true,
     texture: readTextField(form, "texture", current.texture),
+    brokenTexture: readTextField(form, "brokenTexture", current.brokenTexture),
+    breakSound: readTextField(form, "breakSound", current.breakSound),
+    breakFile: readTextField(form, "breakFile", current.breakFile),
+    breakVolume: clampNumber(readTextField(form, "breakVolume", current.breakVolume), 0, 100, DEFAULTS.breakVolume),
     animation: readTextField(form, "animation", current.animation),
     direction: readTextField(form, "direction", current.direction),
     double: readCheckboxField(form, "double", current.double),
     flip: readCheckboxField(form, "flip", current.flip),
+    hinge: readTextField(form, "hinge", current.hinge),
     duration: clampNumber(readTextField(form, "duration", current.duration), 0, 10000, DEFAULTS.duration),
     strength: clampNumber(readTextField(form, "strength", current.strength), 0, 3, current.strength),
     refractLight: readCheckboxField(form, "refractLight", current.refractLight),
@@ -1700,6 +1880,13 @@ function getLatestWallDocument(document, id) {
     ?? document;
 }
 
+function sheetSize() {
+  const saved = setting("sheetSize") || {};
+  const width = Math.min(Number(saved.width) || 660, innerWidth - 16);
+  const height = Math.min(Number(saved.height) || Math.round(innerHeight * 0.92), innerHeight - 24);
+  return {width, height};
+}
+
 function patchWallConfig() {
   const WallConfigClass = typeof WallConfig !== "undefined" ? WallConfig : globalThis.WallConfig;
   if (!WallConfigClass?.prototype || WallConfigClass.prototype._v11adPatched) return;
@@ -1714,8 +1901,7 @@ function patchWallConfig() {
         const merge = foundry?.utils?.mergeObject;
         const base = merge ? merge({}, defaultOptions, { inplace: false }) : { ...defaultOptions };
         base.resizable = true;
-        base.width = Math.max(Number(base.width) || 0, 620);
-        base.height = Math.max(Number(base.height) || 0, 620);
+        Object.assign(base, sheetSize());
         return base;
       },
       configurable: true
@@ -1766,6 +1952,7 @@ function ensureResizableWallConfig(app, $html) {
   const $window = app?.element?.length ? app.element : $html.closest(".app.window-app");
   if (!$window?.length) return;
 
+  const firstRender = !$window.hasClass("v11ad-resizable-window");
   $window.addClass("v11ad-resizable-window uad-window");
   app.options.resizable = true;
   // Reassert numeric dimensions even if an asynchronous sheet extension sets
@@ -1773,7 +1960,13 @@ function ensureResizableWallConfig(app, $html) {
   if (!app._uadSized) {
     app._uadSized = true;
     const position = app.setPosition.bind(app);
-    let height = Math.min(680, Math.floor(innerHeight * 0.84));
+    let height = sheetSize().height;
+    const resize = app._onResize.bind(app);
+    app._onResize = event => {
+      const {offsetWidth: width, offsetHeight: height} = app.element[0];
+      if (width && height && !app._minimized) game.settings.set(MODULE_ID, "sheetSize", {width, height});
+      return resize(event);
+    };
     app.setPosition = (options = {}) => {
       const next = boundResize(app, options);
       if (Number.isFinite(next.height)) {
@@ -1787,7 +1980,15 @@ function ensureResizableWallConfig(app, $html) {
       app.options.height = height;
       return position(next);
     };
-    app.setPosition({ width: Math.min(660, innerWidth), height });
+  }
+  if (firstRender) {
+    const size = sheetSize();
+    const scale = app.position.scale || 1;
+    const width = Math.min(size.width, Math.floor((innerWidth - 16) / scale));
+    const height = Math.min(size.height, Math.floor((innerHeight - 24) / scale));
+    // v11 can override top/left while resizing a previously off-screen sheet.
+    app.setPosition({width, height, left: 0, top: 0});
+    app.setPosition({left: (innerWidth - width * scale) / 2, top: (innerHeight - height * scale) / 2});
   }
 }
 
@@ -1801,7 +2002,7 @@ function checked(value) {
 
 function dtypeForKey(key) {
   if (["enabled", "double", "flip", "refractLight"].includes(key)) return "Boolean";
-  if (["duration", "strength", "offsetX", "offsetY", "scaleX", "scaleY"].includes(key)) return "Number";
+  if (["duration", "strength", "offsetX", "offsetY", "scaleX", "scaleY", "breakVolume"].includes(key)) return "Number";
   return "String";
 }
 
@@ -1837,6 +2038,35 @@ const editors = new Map();
 
 function attachEditor(app, wall, block, doors, html) {
   const input = block.find('[data-v11ad-key="texture"]');
+  const damage = block.find('[data-v11ad-key="brokenTexture"]');
+  const thumbnail = block.find(".uad-damage-thumb");
+  const sound = block.find('[data-v11ad-key="breakSound"]');
+  const file = block.find('[data-v11ad-key="breakFile"]');
+  const doorSound = html.find('[name="doorSound"]');
+  const listen = block.find(".uad-listen");
+  function showHinge() {
+    const singleSwing = getFieldByKey(block[0], "animation").value === "swing" && !getFieldByKey(block[0], "double").checked;
+    block.find(".uad-hinge").toggle(singleSwing);
+  }
+  showHinge();
+  function showBreakSound() {
+    const cfg = getV11ADFormData(block[0], wall);
+    const material = breakMaterial(cfg, doorSound.val());
+    sound.find('[value="auto"]').text("Автоподбор: " + BREAK_SOUNDS[material]);
+    block.find(".uad-sound-file").toggle(cfg.breakSound === "custom");
+    listen.prop("disabled", !cfg.breakVolume || cfg.breakSound === "none" || (cfg.breakSound === "custom" && !cfg.breakFile));
+  }
+  showBreakSound();
+  doorSound.on("change.uadBreak", showBreakSound);
+  listen.on("click", () => playBreakSound(getV11ADFormData(block[0], wall), doorSound.val(), true));
+  block.find(".uad-audio-picker").on("click", () => {
+    new FilePicker({type: "audio", current: file.val(), callback: path => file.val(path).trigger("change")}).render(true);
+  });
+  function showDamage() {
+    const path = damage.val().trim() || automaticDamage(input.val().trim());
+    thumbnail.attr({src: path, title: brokenArtwork(path)?.name ?? path});
+  }
+  showDamage();
   const play = block.find(".uad-play");
   let picker, overlay, hidden, frame, timeout, pending, disposed = false;
   let open = Number(html.find('[name="ds"]').val() ?? wall.ds) === stateOpen();
@@ -1869,7 +2099,7 @@ function attachEditor(app, wall, block, doors, html) {
       const previous = overlay.cfg;
       overlay.cfg = cfg;
       overlay.updateTextureOffset();
-      if (previous.double !== cfg.double || previous.flip !== cfg.flip || previous.animation !== cfg.animation) {
+      if (previous.double !== cfg.double || previous.flip !== cfg.flip || previous.hinge !== cfg.hinge || previous.animation !== cfg.animation) {
         overlay.rebuildPanels();
         overlay.applyState(open, false);
       } else {
@@ -1927,7 +2157,10 @@ function attachEditor(app, wall, block, doors, html) {
     }
     if (field.dataset.range) getFieldByKey(block[0], key).value = field.value;
     else if (field.type === "number") block.find('[data-range="' + key + '"]').val(field.value);
-    if (key === "refractLight") return;
+    if (key === "brokenTexture" || key === "texture") showDamage();
+    if (key === "double" || key === "animation") showHinge();
+    if (["texture", "brokenTexture", "breakSound", "breakFile", "breakVolume"].includes(key)) showBreakSound();
+    if (["refractLight", "brokenTexture", "breakSound", "breakFile", "breakVolume"].includes(key)) return;
     if (key === "texture") {
       clearTimeout(timeout);
       if (event.type === "input") {
@@ -1939,9 +2172,13 @@ function attachEditor(app, wall, block, doors, html) {
     if (key === "strength" && !open) open = true;
     schedule();
   });
-  block.find(".uad-browse").on("click", () => {
-    if (picker?.rendered) return picker.bringToTop();
-    picker = new DoorCollection(input[0]);
+  block.find(".uad-auto").on("click", () => damage.val("").trigger("change"));
+  block.find(".uad-browse, .uad-damage-browse").on("click", event => {
+    const broken = event.currentTarget.classList.contains("uad-damage-browse");
+    const field = broken ? damage[0] : input[0];
+    if (picker?.rendered && picker.input === field) return picker.bringToTop();
+    if (picker?.rendered) picker.close();
+    picker = new DoorCollection(field, broken ? automaticDamage(input.val().trim()) : null);
     picker.render(true);
   });
   play.on("click", () => {
@@ -1954,6 +2191,7 @@ function attachEditor(app, wall, block, doors, html) {
     schedule();
   });
   doors.on("change.uad", () => {
+    showBreakSound();
     if (!isDoorFormValue(doors.val())) reset();
   });
   // Tagger inserts its live fieldset before the submit button, sometimes
@@ -1970,6 +2208,7 @@ function attachEditor(app, wall, block, doors, html) {
     observer.observe(footer, { childList: true });
   }
   editors.set(app, () => {
+    doorSound.off("change.uadBreak", showBreakSound);
     observer.disconnect();
     disposed = true;
     reset();
@@ -2025,6 +2264,36 @@ function renderWallConfig(app, html) {
         </div>
       </div>
 
+      <div class="form-group stacked uad-damage-row">
+        <label>После поломки</label>
+        <div class="v11ad-file-row">
+          <button type="button" class="uad-damage-browse" title="Выбитые двери и обломки FA">
+            <img class="uad-damage-thumb" alt=""> Обломки
+          </button>
+          <input type="text" ${inputAttrs("brokenTexture")} value="${escapeHTML(cfg.brokenTexture)}" placeholder="Автоподбор" aria-label="Текстура после поломки">
+          <button type="button" class="uad-auto" title="Вернуть автоподбор"><i class="fas fa-rotate-left"></i></button>
+          <button type="button" class="v11ad-file-picker" title="Своя текстура после поломки"><i class="fas fa-file-import"></i></button>
+        </div>
+      </div>
+
+      <div class="form-group uad-damage-row">
+        <label>Звук поломки</label>
+        <div class="form-fields">
+          <select ${inputAttrs("breakSound")} aria-label="Звук поломки">
+            ${Object.entries(BREAK_SOUNDS).map(([key, text]) => `<option value="${key}" ${selected(cfg.breakSound, key)}>${text}</option>`).join("")}
+          </select>
+          <button type="button" class="uad-listen" title="Прослушать звук поломки" aria-label="Прослушать звук поломки"><i class="fas fa-volume-high"></i></button>
+        </div>
+      </div>
+      <div class="uad-damage-row">
+        <div class="v11ad-file-row uad-sound-file">
+          <input type="text" ${inputAttrs("breakFile")} value="${escapeHTML(cfg.breakFile)}" placeholder="Путь к аудиофайлу" aria-label="Свой звук поломки">
+          <button type="button" class="uad-audio-picker" title="Выбрать аудиофайл"><i class="fas fa-file-import"></i></button>
+        </div>
+      </div>
+      <div class="uad-damage-row">
+        ${slider(cfg, "breakVolume", 0, 100, 1, "%")}
+      </div>
       <div class="form-group">
         <label>Предпросмотр</label>
         <button type="button" class="uad-play" title="Проверить анимацию"><i class="fas fa-play"></i> Открыть / закрыть</button>
@@ -2037,6 +2306,14 @@ function renderWallConfig(app, html) {
       <div class="form-group">
         <label>${RU.flip}</label>
         <input type="checkbox" ${inputAttrs("flip")} value="true" ${checked(cfg.flip)}>
+      </div>
+      <div class="form-group uad-hinge">
+        <label>Петли</label>
+        <select ${inputAttrs("hinge")} aria-label="Петли">
+          <option value="auto" ${selected(cfg.hinge, "auto")}>Автоподбор</option>
+          <option value="start" ${selected(cfg.hinge, "start")}>В начале стены</option>
+          <option value="end" ${selected(cfg.hinge, "end")}>В конце стены</option>
+        </select>
       </div>
 
       <div class="form-group">
@@ -2065,9 +2342,9 @@ function renderWallConfig(app, html) {
 
   block.find(".v11ad-file-picker").on("click", (event) => {
     event.preventDefault();
-    const input = block.find('[data-v11ad-key="texture"]');
+    const input = $(event.currentTarget).siblings('input[type="text"]');
     new FilePicker({
-      type: "imagevideo",
+      type: input.is('[data-v11ad-key="brokenTexture"]') ? "image" : "imagevideo",
       current: input.val(),
       callback: (path) => input.val(path).trigger("change")
     }).render(true);
@@ -2091,6 +2368,7 @@ function renderWallConfig(app, html) {
   const updateDoorVisibility = () => {
     const visible = isDoorFormValue(getCurrentDoorFieldValue(doorFields, document));
     block.toggle(visible);
+    block.find(".uad-damage-row").toggle(Number(doorFields.val()) !== WINDOW_FORM_VALUE);
     block.find(":input").prop("disabled", !visible);
   };
 
@@ -2108,6 +2386,10 @@ function renderWallConfig(app, html) {
 Hooks.once("init", () => {
   registerCoreDoorSounds();
   patchWindowControls();
+
+  game.settings.register(MODULE_ID, "sheetSize", {
+    scope: "client", config: false, type: Object, default: {}
+  });
 
   game.settings.register(MODULE_ID, "defaultTexture", {
     name: "Текстура двери по умолчанию",
@@ -2180,13 +2462,18 @@ Hooks.on("createWall", (document) => {
   refreshSceneDoorLightTool();
 });
 Hooks.on("preUpdateWall", normalizeWindowUpdate);
-Hooks.on("updateWall", (document, changes) => {
+Hooks.on("updateWall", (document, changes, options = {}) => {
   if (!isCurrentCanvasSceneDocument(document)) return;
   if (isTemporaryLightWall(document)) return;
-  if (lightBender.shouldIgnoreSourceWallUpdate(document, changes)) return;
-  const animate = Object.prototype.hasOwnProperty.call(changes, "ds");
-  manager.refreshWall(document, { animate });
   const moduleChanges = changes.flags?.[MODULE_ID];
+  const damageChanged = Object.hasOwn(moduleChanges ?? {}, "brokenFrom") || Object.hasOwn(changes, flagPath("brokenFrom"));
+  if (!damageChanged && lightBender.shouldIgnoreSourceWallUpdate(document, changes)) return;
+  const animate = !damageChanged && Object.prototype.hasOwnProperty.call(changes, "ds");
+  manager.refreshWall(document, { animate });
+  if (damageChanged) {
+    syncDamageControl(document.object?.doorControl);
+    if (options.uadBreak && isBroken(document)) playBreakSound(readDoorConfig(document), document.doorSound);
+  }
   if (moduleChanges?.isWindow !== undefined || changes[`flags.${MODULE_ID}.isWindow`] !== undefined) {
     const control = document.object?.doorControl;
     if (control?.icon) control.icon.texture = control._getTexture();

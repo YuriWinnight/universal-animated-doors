@@ -22,6 +22,36 @@ For a manual installation or migration from the old module:
 Existing door flags from `v11-animated-doors` are still read, so configured
 doors keep their textures and animation settings after the package rename.
 
+## 0.9.2
+
+- FA Metal Gray/Rusty E3 has its handle on the opposite edge. Automatic
+  pivots account for that and mirroring. Single swing doors also have a
+  per-wall hinge override (start or end of the wall).
+- Break volume is adjustable from 0 to 100% per door, default 75%.
+  Preview uses the same level. Glass (FA glassbreak) and organic (local
+  Magic Sound Effects Bundle impact and rip) are included in automatic
+  material detection and the sound picker.
+
+## 0.9.1
+
+- Automatic break sounds, per-wall override, custom audio, mute and local preview.
+  Wood uses the original FA wood_break.ogg from the Caravan Road scene. Stone
+  combines the local collapse recording and FA DirtCollapse. Steel combines
+  FA metalhit and heavysmash. The included audio is not licensed for standalone
+  redistribution by this release.
+- Separate native-style hover states for the door and hammer. Wall sheets
+  start at 92% of viewport height and remember manual resizes per client.
+
+## 0.9.0
+
+- GM: hover a normal or secret door and click the hammer to break it. Click
+  the wrench to restore the prior closed, locked, or open state. Players see
+  the debris, not a clickable door. No walls are created or removed.
+- The wall sheet accepts an optional damage image. Clear it to match the
+  original FA artwork automatically. Custom doors default to broken boards.
+- Includes 225 fallen or damaged assets and 82 debris presets from the
+  Forgotten Adventures Dungeondraft packs.
+
 ## 0.8.6
 
 - Animated closing takes 400 ms, including in the preview. Opening uses the

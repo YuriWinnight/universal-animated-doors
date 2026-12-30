@@ -1,25 +1,51 @@
 import { catalog } from "./catalog.js";
+import { brokenCatalog, brokenPairs } from "./broken-catalog.js";
 
 export const textureBase = "modules/universal-animated-doors/textures/fa/";
-const src = item => textureBase + item.id + ".png";
+const brokenBase = "modules/universal-animated-doors/textures/broken/";
+const brokenSrc = id => brokenBase + id + ".webp";
+const brokenByPath = new Map(brokenCatalog.map(item => [brokenSrc(item.id), item]));
+const doubleWidth = new Set(catalog.filter(item => item.cells === 2).map(item => textureBase + item.id + ".png"));
+const materials = new Map(catalog.map(item => [textureBase + item.id + ".png", item.mats]));
+export function breakMaterial(cfg, doorSound) {
+  const mats = materials.get(cfg.texture) ?? brokenByPath.get(cfg.brokenTexture)?.mats ?? [];
+  // Greenhouse leaves have metal frames, but it is the pane that shatters.
+  if (mats.includes("Стекло")) return "glass";
+  if (mats.includes("Органика")) return "organic";
+  const material = mats[0];
+  if (material === "Дерево") return "wood";
+  if (material === "Камень") return "stone";
+  if (material === "Металл") return "steel";
+  if (/glass/i.test(doorSound)) return "glass";
+  if (/organic/i.test(doorSound)) return "organic";
+  if (/stone/i.test(doorSound)) return "stone";
+  if (/metal|steel|jail|prison|industrial/i.test(doorSound)) return "steel";
+  return "wood";
+}
+export const brokenArtwork = path => brokenByPath.get(path);
+export const needsTwoRemnants = (original, damage) => doubleWidth.has(original) && brokenArtwork(damage)?.cells === 1;
+export function automaticDamage(path) {
+  const id = path.startsWith(textureBase) ? path.slice(textureBase.length).split(".")[0] : "";
+  return brokenSrc(Object.hasOwn(brokenPairs, id) ? brokenPairs[id] : "debris-pile-wood-ashen-a14");
+}
 const span = n => n + (n === 1 ? " клетка" : " клетки");
 const colors = {
   Ashen: "Пепельный", Light: "Светлый", Dark: "Тёмный", Walnut: "Орех", Red: "Красный",
   Gray: "Серый", Rusty: "Ржавчина", Black: "Чёрный", Redrock: "Красный камень",
   Earthy: "Землистый", Slate: "Сланец", Sandstone: "Песчаник", Volcanic: "Вулканический",
-  Blue: "Синий", Green: "Зелёный", Purple: "Фиолетовый", Brass: "Латунь", Frosty: "Иней"
+  Blue: "Синий", Green: "Зелёный", Purple: "Фиолетовый", Brass: "Латунь", Frosty: "Иней", Snowy: "Снег", Night: "Ночь"
 };
 const woods = {
   Ashen: "Пепельное дерево", Light: "Светлое дерево", Dark: "Тёмное дерево",
-  Red: "Красное дерево", Walnut: "Орех", Frosty: "Дерево в инее", Wooden: "Дерево катакомб"
+  Red: "Красное дерево", Walnut: "Орех", Frosty: "Дерево в инее", Snowy: "Дерево в снегу", Wooden: "Дерево катакомб"
 };
 const woodType = item => item.name.split(" ").find(word => Object.hasOwn(woods, word));
 
 function caption(item) {
   const tokens = item.name.split(" ");
   const tint = tokens.map(t => colors[t]).filter(Boolean).join(" / ");
-  const variant = tokens.filter(t => /^[A-Z]\d?$/.test(t)).join(" ");
-  const style = /Double/.test(item.name) ? "Двойная" : /Curved/.test(item.name) ? "Изогнутая" : "";
+  const variant = tokens.filter(t => /^[A-Z]\d*$/.test(t)).join(" ");
+  const style = item.damaged ? "Разбитая" : /Double/.test(item.name) ? "Двойная" : /Curved/.test(item.name) ? "Изогнутая" : "";
   return [style, tint, variant].filter(Boolean).join(" ") || item.name;
 }
 
@@ -42,13 +68,14 @@ export class DoorCollection extends Application {
     return super.setPosition(boundResize(this, options));
   }
 
-  constructor(input) {
+  constructor(input, damageDefault = null) {
     super({
-      title: "Коллекция дверей FA", classes: ["uad-collection", "uad-window"],
+      title: damageDefault ? "Выбитые двери и обломки FA" : "Коллекция дверей FA", classes: ["uad-collection", "uad-window"],
       width: Math.min(800, innerWidth - 24), height: Math.min(745, innerHeight - 36),
       resizable: true
     });
     this.input = input;
+    this.damageDefault = damageDefault;
   }
 
   async _renderInner() {
@@ -72,17 +99,21 @@ export class DoorCollection extends Application {
     const search = root.querySelector("input");
     const results = root.querySelector(".uad-results");
     const preview = root.querySelector("figure");
-    const selected = this.input.value;
+    const selected = this.input.value || this.damageDefault;
+    const entries = this.damageDefault ? brokenCatalog : catalog;
+    const src = item => this.damageDefault ? brokenSrc(item.id) : textureBase + item.id + ".png";
     const group = document.createElement("optgroup");
     group.label = "Дерево";
     group.append(new Option("Все деревянные", "Дерево"));
-    for (const [key, label] of Object.entries(woods)) group.append(new Option(label, key));
+    for (const [key, label] of Object.entries(woods)) {
+      if (entries.some(item => woodType(item) === key)) group.append(new Option(label, key));
+    }
     material.append(group);
-    for (const mat of new Set(catalog.flatMap(item => item.mats))) {
+    for (const mat of new Set(entries.flatMap(item => item.mats))) {
       if (mat !== "Дерево") material.add(new Option(mat, mat));
     }
-    for (const kind of new Set(catalog.map(item => item.category))) type.add(new Option(kind, kind));
-    for (const n of new Set(catalog.map(item => item.cells))) size.add(new Option(span(n), n));
+    for (const kind of new Set(entries.map(item => item.category))) type.add(new Option(kind, kind));
+    for (const n of new Set(entries.map(item => item.cells))) size.add(new Option(span(n), n));
 
     const show = item => {
       preview.querySelector("img").src = src(item);
@@ -90,14 +121,14 @@ export class DoorCollection extends Application {
     };
     const refresh = () => {
       const query = search.value.toLowerCase().replaceAll("ё", "е").trim();
-      const items = catalog.filter(item =>
+      const items = entries.filter(item =>
         (!material.value || item.mats.includes(material.value) || woodType(item) === material.value) &&
         (!type.value || item.category === type.value) &&
         (!size.value || item.cells === Number(size.value)) &&
         (!query || [item.name, item.category, ...item.mats, caption(item)].join(" ").toLowerCase().replaceAll("ё","е").includes(query)));
       results.replaceChildren();
       results.scrollTop = 0;
-      root.querySelector("output").textContent = "Текстуры: " + items.length + " / " + catalog.length;
+      root.querySelector("output").textContent = "Текстуры: " + items.length + " / " + entries.length;
       preview.hidden = !items.length;
       if (!items.length) {
         results.textContent = "Нет подходящих дверей";
