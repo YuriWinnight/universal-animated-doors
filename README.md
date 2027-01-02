@@ -22,6 +22,33 @@ For a manual installation or migration from the old module:
 Existing door flags from `v11-animated-doors` are still read, so configured
 doors keep their textures and animation settings after the package rename.
 
+## 0.9.8
+
+- Centre the 48 wide FA frames on wall endpoints.
+- Adjust post width along the wall, height across it, and symmetric offset in
+  scene pixels. Positive values spread the posts; negative values bring them
+  together. These controls do not move the door, its shadow, or the wall.
+
+## 0.9.7
+
+- Fit the visible edges of all 174 frame textures to the door wall, including
+  mirrored gate posts. Leaf offsets no longer move the stationary frame.
+
+## 0.9.6
+
+- Double-click a slider to restore the default. Drag or use arrow keys to adjust.
+- Chain through libWrapper for door sounds, preserving PF1e Ru playback and filtering.
+- Keep Lock & Key and Monk's trigger fields together on one wall sheet tab.
+
+## 0.9.5
+
+- Star items in the door, damage and frame libraries. Favorites are client-local.
+- Add 174 optional stationary FA door frames. Leave the frame empty or clear it with the X.
+- Local playback follows the listening token, sound-blocking walls and Levels
+  floors. At 20 grid cells or three floors the door is inaudible. A GM without
+  a token listens to the selected floor. Sound previews are not attenuated.
+- Wall hiding keeps the initial multi-selection intact for preview and batch edits.
+
 ## 0.9.4
 
 - GM: check "Скрыть стены" under the door preview to hide wall guides locally.

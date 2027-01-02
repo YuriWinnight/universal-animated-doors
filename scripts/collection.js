@@ -1,5 +1,11 @@
 import { catalog } from "./catalog.js";
 import { brokenCatalog, brokenPairs } from "./broken-catalog.js";
+import { frameCatalog } from "./frame-catalog.js";
+
+const moduleId = "universal-animated-doors";
+const frameSrc = item => `modules/${moduleId}/textures/frames/${item.id}.webp`;
+const frames = new Map(frameCatalog.map(item => [frameSrc(item), item]));
+export const frameArtwork = path => frames.get(path);
 
 export const textureBase = "modules/universal-animated-doors/textures/fa/";
 const brokenBase = "modules/universal-animated-doors/textures/broken/";
@@ -30,6 +36,7 @@ export function automaticDamage(path) {
 }
 const span = n => n + (n === 1 ? " клетка" : " клетки");
 const colors = {
+  White: "Белый", Wide: "Широкий", Thin: "Узкий",
   Ashen: "Пепельный", Light: "Светлый", Dark: "Тёмный", Walnut: "Орех", Red: "Красный",
   Gray: "Серый", Rusty: "Ржавчина", Black: "Чёрный", Redrock: "Красный камень",
   Earthy: "Землистый", Slate: "Сланец", Sandstone: "Песчаник", Volcanic: "Вулканический",
@@ -45,7 +52,7 @@ function caption(item) {
   const tokens = item.name.split(" ");
   const tint = tokens.map(t => colors[t]).filter(Boolean).join(" / ");
   const variant = tokens.filter(t => /^[A-Z]\d*$/.test(t)).join(" ");
-  const style = item.damaged ? "Разбитая" : /Double/.test(item.name) ? "Двойная" : /Curved/.test(item.name) ? "Изогнутая" : "";
+  const style = item.damaged ? "Разбитая" : /Double/.test(item.name) ? (/Frame/.test(item.name) ? "Двойной" : "Двойная") : /Curved/.test(item.name) ? "Изогнутая" : "";
   return [style, tint, variant].filter(Boolean).join(" ") || item.name;
 }
 
@@ -69,12 +76,14 @@ export class DoorCollection extends Application {
   }
 
   constructor(input, damageDefault = null) {
+    const isFrame = input.dataset.v11adKey === "frame";
     super({
-      title: damageDefault ? "Выбитые двери и обломки FA" : "Коллекция дверей FA", classes: ["uad-collection", "uad-window"],
+      title: isFrame ? "Дверные проёмы FA" : damageDefault ? "Выбитые двери и обломки FA" : "Коллекция дверей FA", classes: ["uad-collection", "uad-window"],
       width: Math.min(800, innerWidth - 24), height: Math.min(745, innerHeight - 36),
       resizable: true
     });
     this.input = input;
+    this.isFrame = isFrame;
     this.damageDefault = damageDefault;
   }
 
@@ -88,7 +97,7 @@ export class DoorCollection extends Application {
       </div>
       <figure><img alt=""><figcaption></figcaption></figure>
       <div class="uad-results"></div>
-      <div class="uad-bottom"><output></output><input type="search" placeholder="Поиск по названию или цвету" aria-label="Поиск"></div>
+      <div class="uad-bottom"><button type="button" class="uad-favorites" aria-pressed="false" title="Только избранное"><i class="fas fa-star"></i> Избранное</button><output></output><input type="search" placeholder="Поиск по названию или цвету" aria-label="Поиск"></div>
     </section>`);
   }
 
@@ -100,8 +109,11 @@ export class DoorCollection extends Application {
     const results = root.querySelector(".uad-results");
     const preview = root.querySelector("figure");
     const selected = this.input.value || this.damageDefault;
-    const entries = this.damageDefault ? brokenCatalog : catalog;
-    const src = item => this.damageDefault ? brokenSrc(item.id) : textureBase + item.id + ".png";
+    const entries = this.isFrame ? frameCatalog : this.damageDefault ? brokenCatalog : catalog;
+    const src = item => this.isFrame ? frameSrc(item) : this.damageDefault ? brokenSrc(item.id) : textureBase + item.id + ".png";
+    const favorites = new Set(game.settings.get(moduleId, "favorites") || []);
+    const filter = root.querySelector(".uad-favorites");
+    const onlyFavorites = () => filter.getAttribute("aria-pressed") === "true";
     const group = document.createElement("optgroup");
     group.label = "Дерево";
     group.append(new Option("Все деревянные", "Дерево"));
@@ -122,6 +134,7 @@ export class DoorCollection extends Application {
     const refresh = () => {
       const query = search.value.toLowerCase().replaceAll("ё", "е").trim();
       const items = entries.filter(item =>
+        (!onlyFavorites() || favorites.has(src(item))) &&
         (!material.value || item.mats.includes(material.value) || woodType(item) === material.value) &&
         (!type.value || item.category === type.value) &&
         (!size.value || item.cells === Number(size.value)) &&
@@ -131,7 +144,7 @@ export class DoorCollection extends Application {
       root.querySelector("output").textContent = "Текстуры: " + items.length + " / " + entries.length;
       preview.hidden = !items.length;
       if (!items.length) {
-        results.textContent = "Нет подходящих дверей";
+        results.textContent = onlyFavorites() ? "В избранном нет подходящих текстур" : "Нет подходящих текстур";
         return;
       }
       show(items.find(item => src(item) === selected) || items[0]);
@@ -162,17 +175,47 @@ export class DoorCollection extends Application {
           if (this.input.isConnected) $(this.input).val(src(item)).trigger("change");
           this.close();
         };
-        grid.append(button);
+        const cell = document.createElement("div");
+        cell.className = "uad-entry";
+        const star = document.createElement("button");
+        star.type = "button";
+        star.className = "uad-star";
+        const path = src(item);
+        const paint = () => {
+          const saved = favorites.has(path);
+          star.title = saved ? "Убрать из избранного" : "Добавить в избранное";
+          star.setAttribute("aria-label", star.title + ": " + item.name);
+          star.setAttribute("aria-pressed", String(saved));
+          star.innerHTML = saved ? '<i class="fas fa-star"></i>' : '<i class="far fa-star"></i>';
+        };
+        paint();
+        star.onclick = async () => {
+          const next = new Set(game.settings.get(moduleId, "favorites") || []);
+          if (favorites.has(path)) next.delete(path);
+          else next.add(path);
+          await game.settings.set(moduleId, "favorites", [...next]);
+          if (next.has(path)) favorites.add(path);
+          else favorites.delete(path);
+          paint();
+          if (onlyFavorites()) refresh();
+        };
+        cell.append(button, star);
+        grid.append(cell);
       }
       results.append(fragment);
     };
     root.querySelector(".uad-filters").onchange = search.oninput = refresh;
+    filter.onclick = () => {
+      filter.setAttribute("aria-pressed", String(!onlyFavorites()));
+      refresh();
+    };
     root.querySelector(".uad-filters button").onclick = () => {
+      filter.setAttribute("aria-pressed", "false");
       material.value = type.value = size.value = search.value = "";
       refresh();
     };
     refresh();
-    results.querySelector('[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
+    results.querySelector('.uad-entry > button:first-child[aria-pressed="true"]')?.scrollIntoView({block:"nearest"});
   }
 }
 
